@@ -3,18 +3,22 @@
     python cloud/check_render.py TOKENIZER_DIR runs/sft.jsonl [MAX_LEN] [TARGETS] [RECOVERY_WEIGHT]
 """
 import json
+import math
 import sys
 from pathlib import Path
 
+max_len = int(sys.argv[3]) if len(sys.argv) > 3 else 16384
+targets = sys.argv[4] if len(sys.argv) > 4 else "all"
+weight = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
+if targets not in ("all", "skip-after-solved", "first-solve") or not math.isfinite(weight) or weight < 0:
+    raise SystemExit("TARGETS is all, skip-after-solved or first-solve; RECOVERY_WEIGHT a finite number >= 0, "
+                     "as train_lora.py accepts")  # a pre-flight must not pass what training refuses (Codex)
 tr = __import__("transformers")
 sys.path.insert(0, str(Path(__file__).parent))
 import train_lora  # noqa: E402
 
 tok = tr.AutoTokenizer.from_pretrained(sys.argv[1])
 rows = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()]
-max_len = int(sys.argv[3]) if len(sys.argv) > 3 else 16384
-targets = sys.argv[4] if len(sys.argv) > 4 else "all"
-weight = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
 stats = {"examples": 0, "skipped_long": 0, "target_tokens": 0, "prompt_tokens": 0}
 examples = [ex for row in rows for ex in train_lora.turn_examples(tok, row, max_len, stats, targets, weight)]
 print(json.dumps(stats))

@@ -192,9 +192,10 @@ def cmd_regrade(args):
             raise SystemExit(str(exc))
         rows += out["rows"]
         skipped.update(out["skipped"])
-    changed = [r for r in rows if not r["same"]]
-    print(json.dumps({"submissions": len(rows), "changed": len(changed), "errors": sum("error" in r for r in rows),
-                      "not_rescored": dict(skipped), "rows": changed if args.changed else rows}, indent=1))
+    differ = [r for r in rows if not r["same"]]  # a verdict the rule changed, or a record that could not be rescored
+    print(json.dumps({"submissions": len(rows), "changed": sum("error" not in r for r in differ),
+                      "errors": sum("error" in r for r in differ), "not_rescored": dict(skipped),
+                      "rows": differ if args.changed else rows}, indent=1))
     return 0
 
 

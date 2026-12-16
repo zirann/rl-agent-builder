@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import time
 from pathlib import Path
 
@@ -41,12 +42,31 @@ def render(tok, messages, tools, generation_prompt):
                                    enable_thinking=False)
 
 
+# The environment's verdict line in a run_experiment result (rlab.environment); the program's output comes after it.
+VERDICT = re.compile(r"^Score: \S+ \(lower of the two runs\)\. Solved: (yes|no)\b", re.M)
+
+
+def experiment_verdict(messages, i):
+    """"yes" or "no" if message i is a run_experiment result with a verdict, else None. The tool is identified by its
+    call id and the verdict read from the environment's own line, before the program's output: a read_file of source
+    or a log that contains "Solved: yes" is not a solve (Codex, public review)."""
+    m = messages[i]
+    if m["role"] != "tool":
+        return None
+    call = next((c for a in messages[:i] if a["role"] == "assistant" for c in (a.get("tool_calls") or [])
+                 if c.get("id") == m.get("tool_call_id")), None)
+    if call is None or call["function"]["name"] != "run_experiment":
+        return None
+    found = VERDICT.findall(str(m.get("content", "")).split("\nOutput of the standard run", 1)[0])
+    return found[-1] if found else None
+
+
 def first_solve(messages):
     """Cut a trajectory right after its first solved development experiment, keeping the next assistant turn only if
     it submits. 31% of the original trained turns and 56% of target tokens came after the teacher had already seen
     "Solved: yes" (fine-tuning diagnosis); the student rarely reaches those states and they teach it to keep going."""
     for i, m in enumerate(messages):
-        if m["role"] == "tool" and "Solved: yes" in str(m.get("content", "")):
+        if experiment_verdict(messages, i) == "yes":
             cut = messages[:i + 1]
             nxt = next((j for j in range(i + 1, len(messages)) if messages[j]["role"] == "assistant"), None)
             if nxt is not None and any(c["function"]["name"] == "submit" for c in messages[nxt].get("tool_calls", [])):
@@ -57,7 +77,7 @@ def first_solve(messages):
 
 def recovering(messages, t) -> bool:
     """The turn answers an experiment that crashed or stayed below the threshold."""
-    return t > 0 and messages[t - 1]["role"] == "tool" and "Solved: no" in str(messages[t - 1].get("content", ""))
+    return t > 0 and experiment_verdict(messages, t - 1) == "no"
 
 
 def turn_examples(tok, row, max_len, stats, targets="all", recovery_weight=1.0):
@@ -138,6 +158,10 @@ def main():
         ap.error("--steps must be a positive integer")
     if not math.isfinite(args.recovery_weight) or args.recovery_weight < 0:  # a negative weight reverses the gradient
         ap.error("--recovery-weight must be a finite number >= 0")
+    if args.accum < 1:  # -1 gave a negative item count and saved an untrained adapter; 0 divided by zero (Codex)
+        ap.error("--accum must be a positive integer")
+    if args.steps is None and not (math.isfinite(args.epochs) and args.epochs > 0):
+        ap.error("--epochs must be a finite number > 0")
     import shutil
 
     import torch  # imported here so the data path above can be checked without torch (cloud/check_render.py)

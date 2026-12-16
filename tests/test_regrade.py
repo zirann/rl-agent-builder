@@ -139,3 +139,18 @@ def test_a_trace_filed_under_another_job_is_refused(tmp_path):
     attempt.rename(moved)
     row = rescore_batch(tmp_path, load_tasks())["rows"][0]
     assert not row["same"] and "not the job's" in row["error"]
+
+
+def test_errors_are_not_counted_as_changes_and_a_damaged_result_does_not_stop_the_batch(tmp_path, capsys):
+    """Codex (third public review): a record that could not be rescored counted as a changed verdict, and a truncated
+    result.json stopped the regrade of every other job. A trace swapped between two samples with the same score passed."""
+    stored_attempt(tmp_path, sample=0)
+    damaged = stored_attempt(tmp_path, sample=1)
+    (damaged / "result.json").write_text('{"status": "subm')
+    swapped = stored_attempt(tmp_path, sample=2)
+    end = json.loads((swapped / "result.json").read_text())
+    (swapped / "result.json").write_text(json.dumps({**end, "final": {"sha256": "another-program"}}))
+    with pytest.raises(SystemExit):
+        main(["regrade", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert (out["submissions"], out["changed"], out["errors"]) == (3, 0, 2)

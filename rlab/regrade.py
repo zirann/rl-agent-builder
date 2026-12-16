@@ -1,4 +1,9 @@
-"""Regrade: score stored programs again under one fixed environment version, without asking any model.
+"""Regrade: score again without asking any model. Two paths.
+
+- `rescore` / `rescore_batch` (the `rlab regrade` command): recompute each stored verdict from the trusted returns its
+  trace already holds, with the current rule. No sandbox, no training; exact.
+- `paired_runs` / `score` / `regrade` (scripts/verify_steps.py): train stored programs again, as below.
+
 
 A trajectory's scores were measured once, with whatever budget the model chose and a training seed that changed with
 every experiment. They cannot show on their own that a code change helped: 14 of the 56 recovery steps first picked
@@ -105,8 +110,10 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]
     # The batch's result must equal the submit event it came from; only the submit event is compared with the new
     # verdict, so a rule change shows as a change, not as an error (Codex, second public review).
+    submitted = (adopted or {}).get("final", {}) or {}
     if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - recorded["reward"]) >= 1e-9
-                                or bool(adopted.get("solved")) != bool(recorded["solved"])):
+                                or bool(adopted.get("solved")) != bool(recorded["solved"])
+                                or submitted.get("sha256", submit["data"].get("sha256")) != submit["data"].get("sha256")):
         row["error"], same = "the batch's result differs from the submit event", False
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
 
@@ -124,7 +131,12 @@ def rescore_batch(batch_dir, tasks) -> dict:
         raise FileNotFoundError(f"no batch directory {batch_dir}")
     rows, skipped = [], Counter()
     for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
-        n, result = latest_attempt(job)
+        try:
+            n, result = latest_attempt(job)
+        except (OSError, ValueError) as exc:  # a damaged result.json fails this job, not the whole regrade (Codex)
+            rows.append({"attempt": str(job), "task": job.name.rpartition("__s")[0], "same": False,
+                         "error": f"unreadable result: {type(exc).__name__}"})
+            continue
         if result is None:
             skipped["unfinished"] += 1
             continue
