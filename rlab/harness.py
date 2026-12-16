@@ -68,6 +68,15 @@ def sendable(reply) -> dict:
     return message
 
 
+def tool_outcome(done, data, infra_errors):
+    """The harness can stop in the middle of a group of tool calls."""
+    if infra_errors >= 3 or (done and data.get("end_reason") == "infra_error"):
+        return "infra_error"
+    if done:
+        return "submitted" if data.get("end_reason") == "submitted" else "no_submission"
+    return None
+
+
 async def run_episode(client, model, task_id: str, record, limits: Limits = Limits()) -> dict:
     """Run one episode. `record(event)` receives every event; the summary is returned and recorded."""
     started = time.monotonic()
@@ -164,18 +173,14 @@ async def run_episode(client, model, task_id: str, record, limits: Limits = Limi
                 if obs["status"] == "infra_error":
                     counters["infra_errors"] += 1
                     infra_this_turn = True
-                    if counters["infra_errors"] >= 3:
-                        return finish(status="infra_error", reward=None)
-                if step.done:
-                    end = obs["data"].get("end_reason")
-                    if end == "infra_error":
-                        return finish(status="infra_error", reward=None)
-                    if end == "submitted":
-                        verdict = obs["data"].get("verdict") or {}
-                        return finish(status="submitted", reward=step.reward, solved=bool(verdict.get("solved")),
-                                      final={"version": obs["data"].get("version"), "sha256": obs["data"].get("sha256"),
-                                             "verdict": verdict, "learning_check": obs["data"].get("learning_check")})
-                    return finish(status="no_submission", reward=0.0)
+                status = tool_outcome(step.done, obs["data"], counters["infra_errors"])
+                if status == "submitted":
+                    verdict = obs["data"].get("verdict") or {}
+                    return finish(status=status, reward=step.reward, solved=bool(verdict.get("solved")),
+                                  final={"version": obs["data"].get("version"), "sha256": obs["data"].get("sha256"),
+                                         "verdict": verdict, "learning_check": obs["data"].get("learning_check")})
+                if status:
+                    return finish(status=status, reward=None if status == "infra_error" else 0.0)
             if infra_this_turn:  # bounded: three infrastructure errors end the episode unscored
                 charged -= 1
                 counters["refunded_replies"] += 1

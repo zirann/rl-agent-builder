@@ -590,6 +590,7 @@ def test_empty_submission_keeps_its_zero_without_a_fictitious_evaluation(tmp_pat
     result, = batch(tmp_path, lambda: Scripted([("s", "submit", {})], label="empty"), [("t0", 0)])
     assert result["scored"] and result["status"] == "submitted" and result["reward"] == 0
     row, = rescore_batch(tmp_path, TASKS)["rows"]
+    assert summarize(collect(tmp_path))["outcomes"] == {"submitted:empty": 1}
     assert row["same"] and row["empty"] and row["reward"] == 0 and not row["solved"]
     # A different task file with starter code cannot justify the empty record.
     changed = {"t0": dataclasses.replace(TASKS["t0"], starter="# initial")}
@@ -776,3 +777,136 @@ def test_bad_selection_fails_before_creating_the_client(kwargs):
     opts = dict(tasks=DEFAULT_TASKS, split=None, task=None, samples=1, concurrency=1, retries=1)
     with pytest.raises(SystemExit, match="batch"):
         cmd_batch(Namespace(**{**opts, **kwargs}))
+
+
+def test_third_infra_error_ends_a_multi_call_turn(tmp_path, monkeypatch):
+    from rlab.models import Reply, ToolCallRequest
+    from rlab.runs import attempt_result
+
+    def down(*args, **kwargs):
+        return JobResult("temporary failure", [], 0.0, 0.0, None)
+
+    monkeypatch.setattr(FakeSandbox, "run", down)
+
+    class Busy(Scripted):
+        def complete(self, messages, tools):
+            if len(messages) == 2:
+                return super().complete(messages, tools)
+            calls = [ToolCallRequest("repeat", "run_experiment", "{}") for _ in range(2)]
+            return Reply("test", calls, "tool_calls", self.label, 0)
+
+    def make():
+        return Busy([("write", "write_file", {"content": "# GOOD"})])
+
+    result, = batch(tmp_path, make, [("t0", 0)], retries=1)
+    assert result["status"] == "infra_error" and result["infra_errors"] == 3
+    for i in (1, 2):
+        assert attempt_result(tmp_path / "t0__s0" / f"attempt-{i}")["status"] == "infra_error"
+
+
+def test_infrastructure_cannot_turn_into_a_scored_miss(tmp_path, monkeypatch):
+    from rlab.regrade import rescore_batch
+    monkeypatch.setattr(FakeSandbox, "run", lambda *a, **kw: JobResult("busy", [], 0.0, 0.0, None))
+    jobs = [("t0", 0)]
+    result, = batch(tmp_path, solver, jobs, retries=0)
+    assert result["status"] == "infra_error"
+    attempt = tmp_path / "t0__s0" / "attempt-1"
+    (attempt / "result.json").unlink()
+    trace = attempt / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    for event in events:  # legacy record, exercise the terminal rule without the checksum
+        event.pop("sample", None)
+        event.pop("event_sha256", None)
+    events[-1].update(status="no_submission", scored=True, reward=0.0, solved=False)
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+    result, = batch(tmp_path, solver, jobs)
+    assert result["status"] == "record_error"
+    assert "error" in rescore_batch(tmp_path, TASKS)["rows"][0]
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["null", "digest", "runs"])
+def test_damaged_submit_at_cutoff_cannot_trigger_new_draw(tmp_path, change):
+    jobs = [("t0", 0)]
+    batch(tmp_path, solver, jobs)
+    d = tmp_path / "t0__s0" / "attempt-1"
+    (d / "result.json").unlink()
+    trace = d / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))[:-2]
+    assert events[-1]["name"] == "submit"
+    for event in events:
+        event.pop("sample", None)
+        event.pop("event_sha256", None)
+    if change == "null":
+        events[-1]["data"] = None
+    elif change == "digest":
+        events[-1]["data"]["sha256"] = "broken"
+    else:
+        events[-1]["data"]["runs"] = []
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = []
+    result, = batch(tmp_path, lambda: calls.append(1) or solver(), jobs)
+    assert not calls and result["status"] == "record_error"
+
+
+def test_same_limits_do_not_allow_switching_the_environment(tmp_path):
+    from rlab.regrade import rescore_batch
+    mountain = {"t0": Task("t0", "MountainCar-v0", "build", "test")}
+    acrobot = {"t0": Task("t0", "Acrobot-v1", "build", "test")}
+    assert mountain["t0"].env.eval_episodes == acrobot["t0"].env.eval_episodes
+    assert mountain["t0"].env.budget == acrobot["t0"].env.budget
+    batch(tmp_path, solver, [("t0", 0)], tasks=mountain)
+    assert rescore_batch(tmp_path, mountain)["rows"][0]["same"]
+    assert "error" in rescore_batch(tmp_path, acrobot)["rows"][0]
+
+
+def test_unreadable_prior_is_visible_in_cli_summary(tmp_path, capsys):
+    from rlab.cli import main
+    batch(tmp_path, solver, [("t0", 0)])
+    d = tmp_path / "t0__s0" / "attempt-1"
+    d.rename(d.with_name("attempt-2"))
+    d.mkdir()
+    (d / "trace.jsonl").write_text("{")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as status:
+        main(["summarize", str(tmp_path)])
+    assert status.value.code == 0
+    summary = json.loads((tmp_path / "summary.json").read_text())["groups"]["all"]
+    assert summary["unreadable_prior_attempts"] == ["t0__s0/attempt-1"]
+    for output in ((tmp_path / "summary.md").read_text(), capsys.readouterr().out):
+        assert "t0__s0/attempt-1" in output
+
+def test_event_integrity_covers_a_changed_prompt_and_a_valid_prefix(tmp_path):
+    from rlab.runs import attempt_result
+    batch(tmp_path, solver, [("t0", 0)])
+    d = tmp_path / "t0__s0" / "attempt-1"
+    (d / "result.json").unlink()
+    p = d / "trace.jsonl"
+    lines = p.read_text().splitlines()
+    for i in range(len(lines) - 1):
+        p.write_text("\n".join(lines[:i+1]) + "\n")
+        assert attempt_result(d) is None
+    start = json.loads(lines[0])
+    start["prompt"] += " extra"
+    for rest in [[], lines[1:]]:
+        p.write_text("\n".join([json.dumps(start)] + rest) + "\n")
+        with pytest.raises(ValueError):
+            attempt_result(d)
+
+
+def test_batch_configuration_is_bound_even_when_model_names_match(tmp_path):
+    from rlab.runs import attempt_result
+    jobs = [("t0", 0)]
+    batch(tmp_path, solver, jobs, identity={"model_config": solver().config})
+    attempt = tmp_path / "t0__s0" / "attempt-1"
+    path = tmp_path / "batch.json"
+    assert attempt_result(attempt)["solved"]
+    manifest = json.loads(path.read_text())
+    manifest["config"]["server"]["image_id"] = "another build"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError):
+        attempt_result(attempt)
+    path.unlink()
+    with pytest.raises(ValueError):
+        attempt_result(attempt)

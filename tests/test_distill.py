@@ -43,3 +43,33 @@ def test_inconsistent_solve_never_becomes_training_data(tmp_path):
     with pytest.raises(ValueError, match="end event"):
         export([root], TASKS, out)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4])
+def test_export_reconciles_each_message_with_the_events(tmp_path, index):
+    from rlab.models import Reply, ToolCallRequest
+
+    class Two(Scripted):
+        def complete(self, messages, tools):
+            return Reply("plan", [ToolCallRequest("repeat", "write_file", '{"content": "# GOOD"}'),
+                                  ToolCallRequest("repeat", "submit", "{}")], "tool_calls", self.label, 0.0)
+
+    root, out = tmp_path / "batch", tmp_path / "edited.jsonl"
+    batch(root, lambda: Two([]), [("tr", 0)], tasks=TASKS)
+    assert export([root], TASKS, tmp_path / "good.jsonl")["examples"] == 1
+    d = root / "tr__s0" / "attempt-1"
+    events = load(d)
+    # Also exercise the semantic check on unsealed archives. Avoid relying on the checksum alone.
+    for event in events:
+        event.pop("sample", None)
+        event.pop("event_sha256", None)
+    (d / "result.json").write_text(json.dumps(events[-1]))
+    transcript = next(e for e in events if e["type"] == "transcript")
+    if index == 2:
+        transcript["messages"][index]["tool_calls"][0]["function"]["arguments"] = '{"content":"BAD"}'
+    else:
+        transcript["messages"][index]["content"] = "not the event"
+    (d / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    with pytest.raises(ValueError):
+        export([root], TASKS, out)
+    assert not out.exists()

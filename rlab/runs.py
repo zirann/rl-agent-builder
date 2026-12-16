@@ -19,7 +19,7 @@ from pathlib import Path
 
 from openenv.core.generic_client import GenericEnvClient
 
-from .harness import Limits, parse_arguments, run_episode
+from .harness import Limits, parse_arguments, run_episode, tool_outcome
 from .report import load, narrative, render
 from .tasks import run_facts
 
@@ -36,8 +36,35 @@ class StorageError(RuntimeError):
     """The run directory cannot be written. Retrying cannot help, so a batch stops instead of looping."""
 
 
+def _event_hash(event, previous):
+    """Detect accidental damage, including in an interrupted trace. This is not a signature."""
+    body = {k: v for k, v in event.items() if k != "event_sha256"}
+    return hashlib.sha256((previous + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()).hexdigest()
+
+
+def _batch_config(batch):
+    try:
+        return json.loads((batch / "batch.json").read_text())["config"]
+    except FileNotFoundError:  # pre-manifest batches and direct callers
+        return None
+
+
+def _chain_seed(config):
+    return "" if config is None else _event_hash({"config": config}, "")
+
+
+def _check_chain(events, config):
+    previous = _chain_seed(config)
+    if any("event_sha256" in e or "sample" in e for e in events):
+        for event in events:
+            previous = _event_hash(event, previous)
+            if event.get("event_sha256") != previous:
+                raise ValueError("batch event checksum mismatch")
+    return previous
+
+
 async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = Limits(),
-                     write_narrative: bool = False, sample: int | None = None) -> dict:
+                     write_narrative: bool = False, sample: int | None = None, chain_seed: str = "") -> dict:
     """Run one episode into `out`. Returns its summary, persisted as result.json, or raises StorageError.
 
     result.json is written right after the episode ends and before anything derived from the trace, so a failure
@@ -53,10 +80,14 @@ async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = 
         raise StorageError(f"cannot create {out}: {exc}") from exc
     broken: list[OSError] = []
     summary = None
+    previous = chain_seed
 
     def record(event):
-        if sample is not None and event["type"] in ("start", "end"):
-            event["sample"] = sample
+        nonlocal previous
+        if sample is not None:
+            if event["type"] in ("start", "end"):
+                event["sample"] = sample
+            previous = event["event_sha256"] = _event_hash(event, previous)
         if not broken:
             try:
                 trace.write(json.dumps(event) + "\n")
@@ -119,19 +150,14 @@ def _same(a, b) -> bool:
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
-def _dispatch(start, batch, task_id):
+def _dispatch(start, config, task_id, task):
     """Compare an episode's configuration with its batch, including the frozen script digest."""
     if start.get("started") is False:  # client creation failed before reset
         return None
     if (not isinstance(start["model"], str) or not isinstance(start["model_config"], dict)
             or type(start["limits"]["max_calls_per_turn"]) is not int):
         raise ValueError("invalid start record")
-    try:
-        raw = (batch / "batch.json").read_text()
-    except FileNotFoundError:  # older and programmatic runs without a manifest
-        raw = None
-    if raw is not None:
-        config = json.loads(raw)["config"]
+    if config is not None:
         client = config["client"]
         for key, field in (("model_config", "model_config"), ("harness", "harness_version")):
             if key in client and not _same(client[key], start[field]):
@@ -145,21 +171,25 @@ def _dispatch(start, batch, task_id):
         if (not isinstance(spec, dict) or type(spec["budget"]) is not int or type(spec["episodes"]) is not int
                 or min(spec["budget"], spec["episodes"]) < 1 or "starter" not in spec):
             raise ValueError("invalid task dispatch")
+        if task and not _same(spec, task.dispatch()):
+            raise ValueError("environment or stored task dispatch differs from selected task")
         return spec
     # Before structured dispatches, these two quantities were recorded in the harness prompt.
     if "prompt" in start:
         budget = re.search(r"budget. = (\d+) calls", start["prompt"])
         count = re.search(r"policy plays (\d+) unseen", start["prompt"])
+        if task and start["prompt"].splitlines()[0] != f"# Task: {task.kind} a reinforcement learning agent for {task.env.id}":
+            raise ValueError("historical environment or task kind differs from selected task")
         if budget and count:
             return {"budget": int(budget[1]), "episodes": int(count[1])}
         raise ValueError("cannot determine historical dispatch")
     raise ValueError("no task dispatch")
 
 
-def _check_events(events, task_id, sample, batch):
+def _check_events(events, task_id, sample, config, task):
     """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
     previous, spec = None, None
-    turn, calls, done = 0, [], False
+    turn, calls, done, failures = 0, [], None, 0
     for event in events:
         kind = event["type"]
         if event.get("task_id", task_id) != task_id:
@@ -169,6 +199,12 @@ def _check_events(events, task_id, sample, batch):
         if kind == "end":
             if calls and event.get("status") != "harness_error":
                 raise ValueError("outcome before tool results")
+            if done and event.get("status") != done:
+                raise ValueError("terminal status differs from final tool")
+            if not done and event.get("status") in ("submitted", "infra_error"):
+                raise ValueError("no terminal tool event")
+            if "infra_errors" in event and not _same(event["infra_errors"], failures):
+                raise ValueError("inconsistent infrastructure failure count")
             break
         if ("scored" in event or "final" in event
                 or (previous is None and kind not in ("start", "harness_error"))
@@ -179,7 +215,7 @@ def _check_events(events, task_id, sample, batch):
         if kind == "start":
             if "task_id" not in event:
                 raise ValueError("missing task identifier")
-            spec = _dispatch(event, batch, task_id)
+            spec = _dispatch(event, config, task_id, task)
         elif kind == "model":
             turn += 1
             if (calls or done or not spec or type(event["turn"]) is not int or event["turn"] != turn
@@ -207,7 +243,9 @@ def _check_events(events, task_id, sample, batch):
                     raise ValueError("invalid tool result")
             if call["name"] != event["name"] or not _same(arguments, event["arguments"]):
                 raise ValueError("tool differs from call")
-            done = event.get("done") is True
+            if event["status"] == "infra_error":
+                failures += 1
+            done = _check_tool(event, failures, spec)
             if done:
                 calls = []
         elif kind == "transcript":
@@ -222,6 +260,42 @@ def _check_events(events, task_id, sample, batch):
             raise ValueError("unknown event")
         previous = kind
     return spec
+
+
+def _check_tool(event, failures, spec):
+    status, name = event["status"], event["name"]
+    if status == "bad_arguments":
+        if any(k in event for k in ("data", "done", "reward")):
+            raise ValueError("unexecuted tool has results")
+        return None
+    data = event["data"]
+    if not isinstance(data, dict) or status not in ("ok", "infra_error", "invalid_tool", "invalid_arguments", "error"):
+        raise ValueError("invalid tool status or payload")
+    reason = data.get("end_reason")
+    if event["done"] != (reason is not None) or reason not in (None, "submitted", "infra_error", "tool_budget_exhausted"):
+        raise ValueError("inconsistent tool termination")
+    if ((reason == "submitted") != (name == "submit" and status == "ok")
+            or (reason == "infra_error") != (event["done"] and status == "infra_error")):
+        raise ValueError("status contradicts terminal event")
+    if status == "infra_error" and ("infra_error" not in data or (name == "submit" and not event["done"])):
+        raise ValueError("invalid infrastructure error")
+    if status == "ok":
+        if name == "write_file":
+            source = event["arguments"]["content"]
+            if hashlib.sha256(source.encode()).hexdigest() != data["sha256"] or type(data["version"]) is not int:
+                raise ValueError("invalid write result")
+        elif name == "read_file":
+            if type(data["version"]) is not int:
+                raise ValueError("invalid read result")
+        elif name == "run_experiment":
+            if type(data["version"]) is not int or not 0 < data["budget"] <= spec["budget"]:
+                raise ValueError("invalid experiment result")
+            # Historical development lists could differ in length from the hidden list.
+            if "environment" in spec:
+                _check_runs(data["runs"], data["verdict"]["runs"], {**spec, "budget": data["budget"]})
+        elif name != "submit":
+            raise ValueError("unknown successful tool")
+    return tool_outcome(event["done"], data, failures)
 
 
 def _check_runs(runs, recorded, spec):
@@ -261,8 +335,6 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dic
     errors = [e["type"] for e in events if e["type"] in ("provider_error", "harness_error")]
     if errors != ([status] if status in ("provider_error", "harness_error") else []):
         raise ValueError("outcome and recorded failure disagree")
-    if status == "infra_error" and not any(e["type"] == "tool" and e.get("status") == status for e in events):
-        raise ValueError("missing infrastructure failure")
     tools = [e for e in events if e["type"] == "tool" and e.get("status") == "ok"]
     if scored:
         counts = {"tool_calls": sum(e["type"] == "tool" and e["status"] != "bad_arguments" for e in events),
@@ -322,12 +394,14 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dic
     return data
 
 
-def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
+def read_attempt(attempt: Path, tasks=None, *, events=None) -> tuple[dict | None, dict | None]:
     """Read one frozen batch attempt once. Only a readable prefix without an end or result is unfinished."""
     try:
-        events = load(attempt)
+        events = load(attempt) if events is None else events
         if any(not isinstance(e, dict) or not isinstance(e.get("type"), str) for e in events):
             raise ValueError("the trace holds a non-event")
+        config = _batch_config(attempt.parent.parent)
+        _check_chain(events, config)
         ends = [e for e in events if e["type"] == "end"]
         try:
             raw = (attempt / "result.json").read_text()
@@ -336,16 +410,29 @@ def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
         task_id, _, sample = attempt.parent.name.rpartition("__s")
         if ends and (len(ends) != 1 or ends[0] is not events[-1]):
             raise ValueError("expected one final end event")
-        spec = _check_events(events, task_id, sample, attempt.parent.parent)
+        task = tasks[task_id] if tasks is not None else None
+        spec = _check_events(events, task_id, sample, config, task)
         if not ends:
             if raw is not None:
                 raise ValueError("result.json without an end event")
+            # A cut after the submit is still a prefix. Its source, runs and verdict must already agree.
+            submit = next((e for e in events if e["type"] == "tool" and e.get("name") == "submit"
+                           and e.get("status") == "ok"), None)
+            if submit is not None:
+                data = submit["data"]
+                verdict = data["verdict"] or {}
+                partial = {"task_id": task_id, "sample": events[0].get("sample"), "scored": True,
+                           "status": "submitted", "reward": submit["reward"], "solved": verdict.get("solved", False),
+                           "final": {k: data[k] for k in ("version", "sha256", "verdict", "learning_check") if k in data}}
+                if data["verdict"] is None:
+                    partial["final"] = {"verdict": {}}
+                _validate_terminal(events, partial, task_id, spec)
             return None, None
         end = ends[0]
         if raw is not None and not _same(json.loads(raw), end):
             raise ValueError("result.json is not the trace's end event")
         return end, _validate_terminal(events, end, task_id, spec)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise ValueError(f"cannot verify {attempt}: {exc}") from exc
 
 
@@ -406,7 +493,7 @@ def check_manifest(out: Path, config: dict) -> None:
     write_atomic(path, json.dumps({"created": time.strftime("%Y-%m-%d %H:%M:%S %Z"), "config": config}, indent=1))
 
 
-def write_loss(attempt: Path, task_id: str, error: str) -> dict:
+def write_loss(attempt: Path, task_id: str, error: str, config=None) -> dict:
     """An attempt that ended without an outcome, written down as unscored so it uses up the retry limit on resume too.
     Its trace gets the failure and the end event as well, so no result.json is without a trace (review 4, S2)."""
     sample = int(attempt.parent.name.rpartition("__s")[2])
@@ -414,11 +501,16 @@ def write_loss(attempt: Path, task_id: str, error: str) -> dict:
               "error": error[:300]}
     try:
         attempt.mkdir(parents=True, exist_ok=True)
+        pending = [{"type": "harness_error", "error": error[:500]}, result]
         with (attempt / "trace.jsonl").open("a") as trace:
             if trace.tell() == 0:
-                trace.write(json.dumps({"type": "start", "task_id": task_id, "sample": sample, "started": False}) + "\n")
-            trace.write(json.dumps({"type": "harness_error", "error": error[:500]}) + "\n")
-            trace.write(json.dumps(result) + "\n")
+                previous = _chain_seed(config)
+                pending.insert(0, {"type": "start", "task_id": task_id, "sample": sample, "started": False})
+            else:
+                previous = _check_chain(load(attempt), config)
+            for event in pending:
+                previous = event["event_sha256"] = _event_hash(event, previous)
+                trace.write(json.dumps(event) + "\n")
         write_atomic(attempt / "result.json", json.dumps(result, indent=1))
     except OSError as exc:
         raise StorageError(f"cannot write {attempt / 'result.json'}: {exc}") from exc
@@ -461,9 +553,14 @@ async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path
 
 
 async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, limits, log, identity) -> list[dict]:
+    config = None
     if identity is not None:  # what produced these results: refuse to mix configurations on resume
         server = await asyncio.to_thread(server_identity, url)
-        check_manifest(out, {"server": server, "client": identity, "limits": dict(limits.__dict__)})
+        config = {"server": server, "client": identity, "limits": dict(limits.__dict__)}
+        check_manifest(out, config)
+    elif (out / "batch.json").exists():
+        raise ConfigMismatch("a batch with a manifest requires the original client identity")
+    chain_seed = _chain_seed(config)
     log = log or (lambda *parts: print(*parts, flush=True))
     gate = asyncio.Semaphore(concurrency)
 
@@ -501,17 +598,18 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
                 try:
                     model = make_model()
                 except Exception as exc:  # the model client could not be created: unscored, and it counts
-                    result = write_loss(attempt, task_id, f"model factory: {type(exc).__name__}: {exc}")
+                    result = write_loss(attempt, task_id, f"model factory: {type(exc).__name__}: {exc}", config)
                 else:
                     try:
-                        result = await run_to_dir(url, model, task_id, attempt, limits, sample=sample)
+                        result = await run_to_dir(url, model, task_id, attempt, limits, sample=sample,
+                                                  chain_seed=chain_seed)
                     except StorageError:
                         raise
                     except Exception as exc:  # unexpected: keep an outcome that reached disk, never redraw it
                         log(f"error {job_dir.name} attempt {n}: {type(exc).__name__}: {exc}")
                         result = attempt_result(attempt) if attempt.exists() else None
                         if result is None:
-                            result = write_loss(attempt, task_id, f"{type(exc).__name__}: {exc}")
+                            result = write_loss(attempt, task_id, f"{type(exc).__name__}: {exc}", config)
                 log(f"done  {job_dir.name} attempt {n}: {(result or {}).get('status')} "
                     f"reward={(result or {}).get('reward')}")
 

@@ -181,8 +181,8 @@ def main():
     args = ap.parse_args()
     if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
         ap.error("--steps must be a positive integer")
-    if not math.isfinite(args.recovery_weight) or args.recovery_weight <= 0:  # negative reverses the gradient; 0
-        ap.error("--recovery-weight must be a finite number > 0")  # makes all-recovery windows steps without a gradient
+    if not 1e-9 <= args.recovery_weight <= 1e9:
+        ap.error("--recovery-weight must be between 1e-9 and 1e9")
     if args.accum < 1:  # -1 gave a negative item count and saved an untrained adapter; 0 divided by zero (Codex)
         ap.error("--accum must be a positive integer")
     if args.steps is None and not (math.isfinite(args.epochs) and args.epochs > 0):
@@ -278,13 +278,13 @@ def main():
         if (i + 1) % args.accum == 0 or i + 1 == n_items:
             for p in params:
                 if p.grad is not None:
-                    p.grad.mul_(4096 / max(1e-9, accum_weight))
+                    p.grad.mul_(4096 / accum_weight)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
-            entry = {"step": step, "of": total_steps, "loss": round(accum_loss / max(1e-9, accum_weight), 4),
+            entry = {"step": step, "of": total_steps, "loss": round(accum_loss / accum_weight, 4),
                      "lr": sched.get_last_lr()[0], "tokens_seen": seen, "elapsed_s": round(time.time() - start, 1)}
             print(json.dumps(entry), flush=True)
             log.write(json.dumps(entry) + "\n")

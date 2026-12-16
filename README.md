@@ -43,7 +43,7 @@ A controller can perform well without learning much from training. The two actio
 
 ## Recover a batch and check its scores
 
-Repeat the batch command with the same configuration and output directory. The runner preserves a completed outcome if the trace was saved just before a process stopped. If the files disagree or a read fails, it stops that job and reports a record error. After addressing the storage issue, rerun the same command. The [evaluation guide](EVALUATION.md) explains the retry limits and how to rescore saved returns without a new model call.
+Plan for resume before starting. Keep the original server running or configure a stable seed suite for both runs (`RLAB_PUBLIC_SALT=1` is suitable for local reproducibility). A new process draws a fresh salt by default, so the runner will refuse a changed suite. Repeat the batch command with the same configuration and output directory. The runner preserves a completed outcome if the trace was saved just before a process stopped. If the files disagree or a read fails, it stops that job and reports a record error. After addressing the storage issue, rerun the same command. The [evaluation guide](EVALUATION.md) explains the retry limits and how to rescore saved returns without a new model call.
 
 ## Recorded results
 

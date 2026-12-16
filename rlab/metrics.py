@@ -106,6 +106,10 @@ def summarize(rows: list[dict]) -> dict:
            # an unscored final attempt was not retried (review 1, item 14)
            "retried_unscored_attempts": sum(len(r["unscored_attempts"]) - (r["status"] in r["unscored_attempts"]
                                                                           and not r.get("scored")) for r in rows)}
+    excluded = [f"{r['task_id']}__s{r['sample']}/attempt-{i}"
+                for r in rows for i in r.get("unreadable_prior_attempts", [])]
+    if excluded:
+        out["unreadable_prior_attempts"] = excluded
     if scored:
         out["solved"] = dict(zip(("rate", "low", "high"), bootstrap(by_task_solved)))
         out["solved"]["count"] = int(sum(sum(v) for v in by_task_solved.values()))
@@ -113,6 +117,7 @@ def summarize(rows: list[dict]) -> dict:
         out["submitted"] = sum(r["status"] == "submitted" for r in scored)
         out["outcomes"] = dict(Counter(
             "solved" if r.get("solved") else
+            "submitted:empty" if r["status"] == "submitted" and r.get("final_statuses") == [] else
             ("no_submission" if r["status"] != "submitted" else "submitted:" + "/".join(r.get("final_statuses", []) or ["?"]))
             for r in scored))
         for key in ("turns", "tool_calls", "experiments", "writes", "no_tool_replies", "bad_arguments",
@@ -185,6 +190,9 @@ def markdown(name: str, groups: dict) -> str:
         unscored = ", ".join(f"{k} {v}" for k, v in s["unscored"].items()) or "0"
         lines.append(f"| {group} | {s['scored']}/{s['planned']} | {unscored} | {solved} | {reward} | {extra} |")
     overall = groups["all"]
+    if overall.get("unreadable_prior_attempts"):
+        lines += ["", "Unreadable prior attempts excluded from retry counts",
+                  *("- " + path for path in overall["unreadable_prior_attempts"])]
     if overall.get("quality"):
         q = overall["quality"]
         lines += ["", f"Trajectory quality (all scored): submitted version tested first {q['tested_before_submit']}; "

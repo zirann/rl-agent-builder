@@ -18,7 +18,7 @@ def test_zero_steps_is_refused_not_a_full_run(tmp_path):
 def test_a_negative_or_infinite_recovery_weight_is_refused(tmp_path):
     """Codex (second and fourth public reviews): a negative weight would reverse the gradient of those turns, NaN would
     poison it, and 0 would let a window of recovery turns take an optimizer step without a gradient."""
-    for weight in ("-1", "0", "nan", "inf"):
+    for weight in ("-1", "0", "nan", "inf", "1e-10", "1e10"):
         out = subprocess.run([sys.executable, "-B", "cloud/train_lora.py", "--data", str(tmp_path / "none.jsonl"),
                               "--model", "unused", "--out", str(tmp_path / "out"), "--recovery-weight", weight],
                              cwd=ROOT, capture_output=True, text=True)

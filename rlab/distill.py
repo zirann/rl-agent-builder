@@ -13,6 +13,42 @@ from pathlib import Path
 
 from .metrics import collect
 from .report import load
+from .runs import read_attempt
+from .harness import FILTERED, NO_TOOL, TRUNCATED, sendable
+from .models import Reply, ToolCallRequest
+
+
+def checked_transcript(row, tasks):
+    """Reconstruct the training conversation from this same read of the adopted episode."""
+    path = Path(row["dir"])
+    events = load(path)
+    end, _ = read_attempt(path, tasks, events=events)
+    if not end or not end.get("solved") or any(row.get(k) != v for k, v in end.items()):
+        raise ValueError(f"{path}: episode changed during export")
+    start = events[0]
+    messages = [{"role": "system", "content": start["system"]}, {"role": "user", "content": start["prompt"]}]
+    limit = start["limits"]["max_calls_per_turn"]
+    for event in events:
+        if event["type"] == "model":
+            calls = [ToolCallRequest(**call) for call in event["tool_calls"]]
+            reason = event["finish_reason"]
+            reply = Reply(event["content"], calls, reason, event["served_model"], event["seconds"])
+            messages.append(sendable(reply))
+            feedback = {"length": TRUNCATED, "content_filter": FILTERED}.get(reason)
+            if feedback or not calls:
+                messages.append({"role": "user", "content": feedback or NO_TOOL})
+            index = 0
+        elif event["type"] == "tool":
+            messages.append({"role": "tool", "tool_call_id": calls[index].id, "content": event["text"]})
+            index += 1
+            if index == limit and not event.get("done"):
+                for extra in calls[index:]:
+                    messages.append({"role": "tool", "tool_call_id": extra.id,
+                                     "content": f"Not executed: at most {limit} tool calls per reply."})
+    copies = [e for e in events if e["type"] == "transcript"]
+    if len(copies) != 1 or copies[0]["messages"] != messages or copies[0]["tools"] != start["tools"]:
+        raise ValueError(f"{path}: transcript differs from recorded messages or tools")
+    return copies[0]
 
 
 def select(batch_dirs: list[Path], tasks: dict, min_reward: float = 1.0) -> tuple[list[dict], list[dict]]:
@@ -31,7 +67,7 @@ def select(batch_dirs: list[Path], tasks: dict, min_reward: float = 1.0) -> tupl
             manifest.append(entry)
             if not keep:
                 continue
-            transcript = next(e for e in load(Path(row["dir"])) if e["type"] == "transcript")
+            transcript = checked_transcript(row, tasks)
             messages = list(transcript["messages"])
             while messages and messages[-1]["role"] != "assistant":
                 messages.pop()  # drop the final tool result; nothing after the submit call is learned
