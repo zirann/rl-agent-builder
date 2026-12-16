@@ -54,6 +54,11 @@ The same small model was evaluated before and after LoRA fine-tuning on successf
 | E5 | Qwen3.5-4B LoRA | test | 13/42 | 12/42 | 0.286 |
 
 E5 minus E4 over 42 pairs on 14 tasks was **-0.010** in mean reward (95% task-clustered bootstrap interval [-0.137, +0.116]).
+
+| Student test slice | Base solved | LoRA solved |
+|---|---:|---:|
+| Environments in the training split | 6/15 | 8/15 |
+| Held-out environments | 5/27 | 4/27 |
 <!-- scorecard -->
 
 Recompute the table and the paired interval directly from the [per-episode outcomes](benchmarks/episodes.csv). This check runs without Docker or a model.
@@ -74,4 +79,4 @@ These are historical measurements. Earlier releases trained the two controllers 
 .venv/bin/rlab check demo/hardcoded_cartpole.py --task cartpole-build
 ```
 
-The full test suite uses Docker. Use a dedicated local Docker engine with no other builder runs in progress. For another Gymnasium environment, see [the custom task example](EVALUATION.md#try-another-environment). The public repository contains the implementation, reusable tests, demonstration scripts and numerical outcomes. Private run archives, model weights and cloud credentials are excluded.
+Both test commands exercise real calibration learners on the CPU. The full test suite also uses Docker. Use a dedicated local Docker engine with no other builder runs in progress. For another Gymnasium environment, see [the custom task example](EVALUATION.md#try-another-environment). The public repository contains the implementation, reusable tests, demonstration scripts and numerical outcomes. Private run archives, model weights and cloud credentials are excluded.

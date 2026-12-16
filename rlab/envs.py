@@ -4,7 +4,7 @@ Adding an environment is one entry here plus its two anchors:
 - floor: mean return of the best state-ignoring policy (uniform random or a constant action),
   measured by scripts/anchors.py over 200 episodes and re-checked by tests/test_envs.py.
 - solved: Gymnasium's reward_threshold where it is attainable, otherwise our calibrated value
-  (calibration/SUMMARY.md); `solved_source` records which.
+  (generate calibration/SUMMARY.md with calibration/run.py); `solved_source` records which.
 A run's normalized score is clip((mean_return - floor) / (solved - floor), 0, 1).
 """
 from __future__ import annotations

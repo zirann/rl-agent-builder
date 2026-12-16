@@ -1,7 +1,7 @@
 """Demo: a hand-written CartPole controller that takes one training step and ignores it.
 
 It balances the pole perfectly with the standard labels and fails when the labels are relabeled, so its
-reward (the worse of the two runs) is 0. See presentation/DEMO.md step 2.
+reward (the worse of the two runs) is 0. See EVALUATION.md.
 """
 
 

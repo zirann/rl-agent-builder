@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 _ENTROPY = random.SystemRandom()
 # candidate 6: the learner reports ready before agent.py runs, so failures before it are the sandbox's.
 # rlab-sandbox:2 ran candidate 5, rlab-sandbox:1 candidates 2-4. RLAB_SANDBOX_IMAGE runs every component on another
-# image, e.g. one just built from a clean clone (scripts/checks/clean_clone.sh).
+# image, e.g. one just built from a clean clone.
 DEFAULT_IMAGE = "rlab-sandbox:3"
 IMAGE = os.environ.get("RLAB_SANDBOX_IMAGE", DEFAULT_IMAGE)
 MAX_SOURCE_BYTES = 64_000

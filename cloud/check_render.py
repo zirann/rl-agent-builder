@@ -1,6 +1,6 @@
 """Local pre-flight for train_lora.py: render real trajectories with the student's chat template (no torch).
 
-    .venv-mlx/bin/python cloud/check_render.py TOKENIZER_DIR sft.jsonl
+    python cloud/check_render.py TOKENIZER_DIR runs/sft.jsonl
 """
 import json
 import sys

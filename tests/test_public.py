@@ -31,3 +31,26 @@ def test_invalid_scorecard(tmp_path, problem):
     path.write_text("\n".join(rows) + "\n")
     with pytest.raises(ValueError, match=problem):
         outcomes(path)
+
+
+def test_training_source_is_local_before_loading_and_saving(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from pathlib import Path
+    from cloud.train_lora import resolve_model
+
+    snapshot = tmp_path / "cached-snapshot"
+    snapshot.mkdir()
+    processor = snapshot / "preprocessor_config.json"
+    processor.write_text("{}")
+    calls = []
+
+    def download(repo_id):
+        calls.append(repo_id)
+        return str(snapshot)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    for name in (str(snapshot), "Qwen/Qwen3.5-4B"):
+        assert processor in list(Path(resolve_model(name)).iterdir())
+    assert calls == ["Qwen/Qwen3.5-4B"]

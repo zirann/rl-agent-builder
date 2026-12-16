@@ -20,14 +20,14 @@ A program implements `train(env, budget, seed)` and returns a controller with `a
 ## What the score misses
 
 - A fixed policy can interact with the environment once and discard the result. Some controllers can infer the action mapping during evaluation. Even full reward on both runs cannot prove learning. Compare the same program with its updates disabled, inspect its training behavior and report that evidence separately. The [fixed CartPole policy](demo/hardcoded_cartpole.py) is a negative control.
-- Tasks are split by task ID. The 20 training and 14 test tasks share environment families. The test results measure other task instances within this collection. They do not measure generalization to unseen simulators. See [the task generator](scripts/make_tasks.py) for the injected defects, weak learners and split.
+- The 20 training tasks span five environments. The 14 test tasks mix five new repairs on those environments with nine tasks on Acrobot, CliffWalking and MountainCarContinuous, which are absent from the training split. The two groups differ in both environment and task mix. Comparing their scores alone cannot isolate the effect of seeing an environment in training. See [the task generator](scripts/make_tasks.py) for the injected defects, weak learners and split.
 - The public salt makes the demo repeatable and its episode seeds predictable. For a fresh comparison, keep a randomly generated `RLAB_SEED_SALT` private and stable across both arms and resumes. Without a configured salt each server process generates its own. Use the same server for both arms and check the suite identities in `batch.json`.
-- Use a dedicated local Docker engine and trusted operators. Run only one writer per batch directory. Use a fresh output directory after changing scripts, model weights or server configuration. The runner cannot detect every change behind a reused path or URL. Inspect interrupted attempts before resuming. A trace can contain a final event without a corresponding completed result file.
+- Use a dedicated local Docker engine and trusted operators. Run only one writer per batch directory. Use a fresh output directory after changing scripts, model weights or server configuration. If report creation fails, the single-run CLI can exit with an error even after the result was written. Inspect the trace and result before retrying. The runner cannot detect every change behind a reused path or URL. Inspect interrupted attempts before resuming. A trace can contain a final event without a corresponding completed result file.
 - Model errors and missing submissions are scored separately from infrastructure failures. Check the number planned, scored and excluded before comparing averages. Classification is imperfect. For example, startup overhead can consume a time budget. Inspect anomalous timeouts and the underlying trace. Treat generated reports as drafts.
 
 ## Try another environment
 
-After the [installation steps](README.md#run-the-demo), try a deterministic 8×8 FrozenLake map. Ad hoc tasks use the in-process server and require an environment available in the sandbox.
+After the [installation steps](README.md#run-the-demo), try a deterministic 8×8 FrozenLake map. Ad hoc tasks use the in-process server and require an environment available in the sandbox. The scripted run reached reward 1 with the public salt. Other training seeds can miss the goal during exploration.
 
 ```sh
 RLAB_PUBLIC_SALT=1 .venv/bin/rlab run --env-id FrozenLake-v1 \
@@ -53,7 +53,7 @@ In a second terminal, use distinct output directories. This launches real model 
 .venv/bin/rlab summarize runs/tuned --compare runs/base
 ```
 
-For training, collect a separate teacher batch with `--split train --samples 4 --out runs/teacher`. Export successful teacher episodes, then run the optional single-GPU script in a separate CUDA environment with PyTorch, Transformers and PEFT supporting Qwen3.5. The training file contains model conversations. Keep it private.
+For training, collect a separate teacher batch with `--split train --samples 4 --out runs/teacher`. Export successful teacher episodes, then run the optional single-GPU script in a separate CUDA environment with PyTorch, Transformers and PEFT supporting Qwen3.5. The training file contains model conversations. Keep it private. The script accepts a local checkpoint directory or [downloads the model snapshot](https://huggingface.co/docs/huggingface_hub/en/guides/download) before training. For repeated experiments, use the same pinned local checkpoint for training and serving.
 
 ```sh
 .venv/bin/rlab export-sft runs/teacher --out runs/sft.jsonl
@@ -66,4 +66,4 @@ python cloud/train_lora.py --data runs/sft.jsonl --model Qwen/Qwen3.5-4B --out r
 
 The [CSV](benchmarks/episodes.csv) has one row per planned sample in four completed historical batches. The [scorecard](scripts/scorecard.py) checks task membership, missing or repeated samples and consistency of outcomes before computing the table. The comparison pairs the two student models on task and sample, then resamples tasks and samples within tasks. Three samples on one task are not three independent tasks.
 
-The teacher solved 45 training episodes. The student solved one more test episode after training, while its mean reward declined slightly. The interval includes both improvement and deterioration. These data cannot establish an improvement or equivalence. The CSV can reproduce the published arithmetic. Assessing a particular model decision or verifying the original simulator return would require the private traces and programs.
+The teacher solved 45 training episodes. The student solved one more test episode after training, while its mean reward declined slightly. The interval includes both improvement and deterioration. These data cannot establish an improvement or equivalence. The CSV can reproduce the published arithmetic. References in source comments to historical reports and validation artifacts describe development runs. These archives are excluded from this release. Assessing a particular model decision or verifying the original simulator return would require the private traces and programs.

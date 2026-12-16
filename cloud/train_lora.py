@@ -7,7 +7,7 @@ at <|im_end|>. Loss is on target tokens only. This keeps training and serving by
 template renders history differently from the generation prefix (the empty think block), at the cost of
 re-processing shared prefixes.
 
-    python train_lora.py --data sft.jsonl --model Qwen/Qwen3.5-4B --out /workspace/student-lora
+    python train_lora.py --data sft.jsonl --model Qwen/Qwen3.5-4B --out runs/student-lora
 """
 import argparse
 import hashlib
@@ -16,8 +16,6 @@ import math
 import random
 import time
 from pathlib import Path
-
-from transformers import AutoTokenizer
 
 TURN_OPEN = "<|im_start|>assistant\n"
 TURN_CLOSE = "<|im_end|>"
@@ -80,6 +78,14 @@ def turn_examples(tok, row, max_len, stats, targets="all"):
         yield prompt_ids, target_ids
 
 
+def resolve_model(name):
+    """Use one local source for the tokenizer, weights and processor files."""
+    if Path(name).is_dir():
+        return name
+    from huggingface_hub import snapshot_download
+    return snapshot_download(repo_id=name)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
@@ -98,11 +104,12 @@ def main():
 
     import torch  # imported here so the data path above can be checked without torch (cloud/check_render.py)
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForImageTextToText
+    from transformers import AutoModelForImageTextToText, AutoTokenizer
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    tok = AutoTokenizer.from_pretrained(args.model)
+    source = args.model if args.dry_run else resolve_model(args.model)
+    tok = AutoTokenizer.from_pretrained(source)
     rows = [json.loads(line) for line in Path(args.data).read_text().splitlines() if line.strip()]
     stats = {"trajectories": len(rows), "examples": 0, "skipped_long": 0, "target_tokens": 0, "prompt_tokens": 0,
              "data_sha256": hashlib.sha256(Path(args.data).read_bytes()).hexdigest()}
@@ -115,7 +122,7 @@ def main():
 
     # The checkpoint is the multimodal layout (model.language_model.*, model.visual.*). Load it with the class that
     # matches it exactly; a text-only class would silently re-initialize unmatched weights.
-    model, info = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="cuda",
+    model, info = AutoModelForImageTextToText.from_pretrained(source, dtype=torch.bfloat16, device_map="cuda",
                                                               output_loading_info=True)
     missing = [k for k in info["missing_keys"] if not k.startswith("mtp.")]
     if missing or info["mismatched_keys"]:
@@ -192,16 +199,16 @@ def main():
     model.save_pretrained(args.out)
     tok.save_pretrained(args.out)
     after = target_loss()
-    merged = model.merge_and_unload()
-    merged.save_pretrained(args.out + "-merged", safe_serialization=True)
-    tok.save_pretrained(args.out + "-merged")
-    for f in Path(args.model).iterdir():  # processor, chat template, etc.: serve both models identically
-        dest = Path(args.out + "-merged") / f.name
-        if f.is_file() and not f.name.endswith(".safetensors") and f.name != "model.safetensors.index.json" and not dest.exists():
-            shutil.copy(f, dest)
     stats.update(pretrain_target_loss=round(before, 4), first8_target_loss_after=round(after, 4))
     Path(args.out, "train_stats.json").write_text(json.dumps({**stats, "steps": step, "args": vars(args),
                                                                "seconds": round(time.time() - start, 1)}, indent=1))
+    merged = model.merge_and_unload()
+    merged.save_pretrained(args.out + "-merged", safe_serialization=True)
+    tok.save_pretrained(args.out + "-merged")
+    for f in Path(source).iterdir():  # processor, chat template, etc.: serve both models identically
+        dest = Path(args.out + "-merged") / f.name
+        if f.is_file() and f.name.endswith(("_config.json", ".jinja", "chat_template.json")) and not dest.exists():
+            shutil.copy(f, dest)
     print("saved", args.out, args.out + "-merged", flush=True)
 
 

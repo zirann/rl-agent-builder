@@ -56,6 +56,15 @@ def table(groups):
     lines += ["", f"E5 minus E4 over {paired['pairs']} pairs on {paired['tasks']} tasks was "
               f"**{d['mean']:+.3f}** in mean reward (95% task-clustered bootstrap interval "
               f"[{d['low']:+.3f}, {d['high']:+.3f}])."]
+    tasks = load_tasks()
+    train_envs = {task.env_id for task in tasks.values() if task.split == "train"}
+    lines += ["", "| Student test slice | Base solved | LoRA solved |", "|---|---:|---:|"]
+    for seen, label in [(True, "Environments in the training split"), (False, "Held-out environments")]:
+        counts = []
+        for batch in ("E4", "E5"):
+            subset = [r for r in groups[batch] if (tasks[r["task_id"]].env_id in train_envs) == seen]
+            counts.append(f"{sum(r['solved'] for r in subset)}/{len(subset)}")
+        lines.append(f"| {label} | {counts[0]} | {counts[1]} |")
     return "\n".join(lines)
 
 

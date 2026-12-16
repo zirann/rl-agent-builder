@@ -1,6 +1,6 @@
 """How much a verdict can be trusted: measurement noise of a mean, and reachability of evaluation episodes.
 
-Two facts from results/evaluation/REPORT.md shape this module:
+Two observations from an unpublished calibration report (REPORT.md) shape this module:
 - A mean over n evaluation episodes is noisy. Near the threshold, one list of 20 episodes disagreed with the
   long-run verdict 7-25% of the time for the Pendulum, Acrobot and MountainCar reference learners. Every result
   therefore carries an approximate 95% interval, and a verdict whose interval contains the threshold is called a
