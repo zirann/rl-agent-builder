@@ -1379,3 +1379,90 @@ def test_regrade_cache_is_specific_to_the_scoring_rule_and_both_runs(monkeypatch
     pairs[0][1] = replace(pairs[0][1], train_seed=1 + pairs[0][1].train_seed)
     regrade(sandbox, task, "# GOOD", pairs, cache)
     assert len(cache) == 3
+
+
+@pytest.mark.parametrize("task_id", ["group/cartpole", "../outside", "", "bad\nid", "id\0"])
+def test_task_ids_must_round_trip_through_one_job_directory(tmp_path, task_id):
+    from rlab.tasks import load_tasks
+
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(json.dumps({"id": task_id, "env_id": "CartPole-v1", "kind": "build", "split": "test"}))
+    with pytest.raises(ValueError, match="task id"):
+        load_tasks(path)
+
+
+def test_batch_rejects_nested_jobs_before_creating_the_output(tmp_path):
+    out = tmp_path / "results"
+    with pytest.raises(ValueError, match="task id"):
+        batch(out, solver, [("group/t0", 0)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_legacy_attempt_cannot_exceed_the_reply_limit(tmp_path, prefix):
+    from rlab.runs import attempt_result
+
+    def edit(events):
+        events[0]["limits"]["max_turns"] = 1
+        if prefix:
+            last = next(e for e in events if e["type"] == "model" and e["turn"] == 2)
+            del events[events.index(last) + 1:]
+
+    batch(tmp_path, solver, [("t0", 0)])
+    path = historical_trace(tmp_path, edit)
+    if prefix:
+        (path / "result.json").unlink()
+    with pytest.raises(ValueError):
+        attempt_result(path)
+
+
+@pytest.mark.parametrize("tool", ["write_file", "read_file", "run_experiment"])
+def test_legacy_prefix_rejects_a_failed_tool_with_success_data(tmp_path, tool):
+    from rlab.runs import attempt_result
+
+    def edit(events):
+        event = next(e for e in events if e.get("name") == tool)
+        event["status"] = "error"
+        del events[events.index(event) + 1:]
+
+    two_versions(tmp_path)
+    path = historical_trace(tmp_path, edit)
+    (path / "result.json").unlink()
+    with pytest.raises(ValueError):
+        attempt_result(path)
+
+
+def test_legacy_turn_with_an_outage_refunds_one_reply(tmp_path, monkeypatch):
+    from rlab.runs import attempt_result
+
+    original = FakeSandbox.run
+
+    def temporary_outage(self, *args, **kwargs):
+        monkeypatch.setattr(FakeSandbox, "run", original)
+        return JobResult("temporary failure", [], 0.0, 0.0, None)
+
+    monkeypatch.setattr(FakeSandbox, "run", temporary_outage)
+    program = [("write", "write_file", {"content": "# GOOD"}),
+               ("try", "run_experiment", {}), ("go", "submit", {})]
+    batch(tmp_path, lambda: Scripted(program), [("t0", 0)])
+
+    def edit(events):
+        events[0]["limits"]["max_turns"] = 2
+
+    result = attempt_result(historical_trace(tmp_path, edit))
+    assert result["turns"] == 3 and result["refunded_replies"] == 1 and result["solved"]
+
+
+@pytest.mark.parametrize("sample", [-1, True, "1"])
+def test_direct_batch_requires_a_valid_sample_index(tmp_path, sample):
+    with pytest.raises(ValueError):
+        batch(tmp_path, solver, [("t0", sample)])
+
+
+def test_a_missing_turn_limit_is_not_a_default(tmp_path):
+    from rlab.runs import attempt_result
+
+    batch(tmp_path, solver, [("t0", 0)])
+    path = historical_trace(tmp_path, lambda events: events[0]["limits"].pop("max_turns"))
+    with pytest.raises(ValueError):
+        attempt_result(path)

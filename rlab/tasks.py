@@ -76,6 +76,12 @@ def tasks_digest(tasks: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
+def validate_task_id(task_id: str) -> None:
+    """A job is one directory whose basename must round-trip through batch_jobs."""
+    if not isinstance(task_id, str) or not task_id or any(c in task_id for c in "/\\\n\r\0"):
+        raise ValueError("task id must be a nonempty single path component")
+
+
 @dataclass(frozen=True)
 class Task:
     id: str
@@ -99,6 +105,7 @@ class Task:
                 "starter": hashlib.sha256(self.starter.encode()).hexdigest() if self.starter else None}
 
     def validate(self) -> None:
+        validate_task_id(self.id)
         if self.env_id not in ENVS:
             raise ValueError(f"{self.id}: unknown environment {self.env_id}")
         if self.kind not in KINDS or self.split not in SPLITS:

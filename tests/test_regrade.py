@@ -10,6 +10,7 @@ import pytest
 
 import rlab.envs as envs
 from rlab.cli import main
+from rlab.harness import Limits
 from rlab.regrade import paired_runs, rescore, rescore_batch
 from rlab.tasks import load_tasks
 
@@ -34,7 +35,7 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
     task = load_tasks()["cliffwalking-build"]
     verdict = verify(task.env, full_runs(), evaluation_runs(task, "final"))
     events = [{"type": "start", "task_id": task.id, "model": "scripted", "dispatch": task.dispatch(),
-               "model_config": {}, "limits": {"max_calls_per_turn": 2}}]
+               "model_config": {}, "limits": vars(Limits())}]
     end = {"type": "end", "task_id": task.id, "status": "submitted" if submitted else "no_submission", "scored": True,
            "reward": verdict["reward"] if submitted else 0.0, "solved": submitted}
     if submitted:

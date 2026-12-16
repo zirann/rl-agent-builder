@@ -15,7 +15,7 @@ from .report import load, render
 from .runs import check_dispatch, run_batch, run_to_dir, server_identity
 from .sandbox import Sandbox
 from .server import build_app, running, serve_forever
-from .tasks import DEFAULT_TASKS, evaluation_runs, load_tasks, verify
+from .tasks import DEFAULT_TASKS, evaluation_runs, load_tasks, validate_task_id, verify
 
 
 def make_model(spec: str, temperature: float | None, max_tokens: int | None):
@@ -120,6 +120,7 @@ def cmd_run(args):
         task = adhoc_task(args)
         tasks = {task.id: task}
         args.task = task.id
+    validate_task_id(args.task)
     model = make_model(args.model, args.temperature, args.max_tokens)
     out = Path(args.out) / f"{args.task}__{model.label}__{time.strftime('%Y%m%d-%H%M%S')}"
 

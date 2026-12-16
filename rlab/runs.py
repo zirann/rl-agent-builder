@@ -23,7 +23,7 @@ from .environment import score_formula
 from .harness import Limits, parse_arguments, run_episode, tool_outcome
 from .report import load, narrative, render
 from .sandbox import response_timeout
-from .tasks import run_facts
+from .tasks import run_facts, validate_task_id
 
 UNSCORED = ("provider_error", "infra_error", "harness_error")
 
@@ -158,8 +158,10 @@ def _dispatch(start, config, task_id, task, regrade):
     if start.get("started") is False:  # client creation failed before reset
         return None
     if (not isinstance(start["model"], str) or not isinstance(start["model_config"], dict)
-            or type(start["limits"]["max_calls_per_turn"]) is not int):
+            or not isinstance(start["limits"], dict)):
         raise ValueError("invalid start record")
+    limits = start["limits"]
+    Limits(max_turns=limits["max_turns"], max_calls_per_turn=limits["max_calls_per_turn"])
     if config is not None:
         client = config["client"]
         for key, field in (("model_config", "model_config"), ("harness", "harness_version")):
@@ -207,6 +209,7 @@ def _dispatch(start, config, task_id, task, regrade):
 def _check_events(events, task_id, sample, config, task, regrade):
     """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
     previous, spec = None, None
+    refunded_turns = set()
     turn, calls, done, failures, version, trials = 0, [], None, 0, 0, 0
     remaining = config["server"].get("max_tool_calls") if config else None
     for event in events:
@@ -231,6 +234,11 @@ def _check_events(events, task_id, sample, config, task, regrade):
                 or ((done or previous in ("provider_error", "context_limit", "harness_error")) and kind != "transcript")
                 or previous == "transcript"):
             raise ValueError(f"invalid trace event {kind} after {previous}")
+        # A turn with one or more infrastructure errors is refunded once, before
+        # the next model request. This also applies to a trace cut before a final outcome.
+        if kind in ("model", "provider_error", "context_limit"):
+            if not spec or turn - len(refunded_turns) >= events[0]["limits"]["max_turns"]:
+                raise ValueError("model request exceeds the recorded turn budget")
         if kind == "start":
             if "task_id" not in event:
                 raise ValueError("missing task identifier")
@@ -272,6 +280,7 @@ def _check_events(events, task_id, sample, config, task, regrade):
                 raise ValueError("tool differs from call")
             if event["status"] == "infra_error":
                 failures += 1
+                refunded_turns.add(turn)
             done = _check_tool(event, failures, spec)
             # Bad arguments never reach the server. Nonterminal infrastructure errors refund a call.
             if event["status"] != "bad_arguments" and remaining is not None:
@@ -327,6 +336,12 @@ def _check_tool(event, failures, spec):
         raise ValueError("status contradicts terminal event")
     if status == "infra_error" and ("infra_error" not in data or (name == "submit" and not event["done"])):
         raise ValueError("invalid infrastructure error")
+    if status != "ok":
+        allowed = {"end_reason"}
+        if status == "infra_error":
+            allowed.update(("infra_error", "traceback"))
+        if data.keys() - allowed:
+            raise ValueError("failed tool carries unexpected result data")
     if status == "ok":
         if name == "write_file":
             source = event["arguments"]["content"]
@@ -633,6 +648,10 @@ async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path
     (review 4, S2). Attempts a killed process left without any outcome are rerun on resume, at most MAX_UNFINISHED
     times. One writer per batch directory: a second one is refused. An unreadable record stops its job. A storage write failure stops the batch.
     """
+    for task_id, sample in jobs:
+        validate_task_id(task_id)
+        if type(sample) is not int or sample < 0:
+            raise ValueError("sample must be a nonnegative integer")
     if len(set(jobs)) != len(jobs):
         raise ValueError("a job appears twice: two writers would race for one directory")
     try:
