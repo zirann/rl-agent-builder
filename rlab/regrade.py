@@ -105,9 +105,11 @@ def rescore_batch(batch_dir, tasks) -> dict:
     if not batch_dir.is_dir():
         raise FileNotFoundError(f"no batch directory {batch_dir}")
     rows, skipped = [], Counter()
-    for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
+    for job in sorted(p for p in batch_dir.iterdir() if "__s" in p.name):
         attempt = job
         try:
+            if not job.is_dir():
+                raise ValueError("not a readable job directory")
             found = attempts(job)
             if not found:
                 skipped["unfinished"] += 1

@@ -12,15 +12,19 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import fmean
 
-from .runs import attempt_result, attempts as attempts_of
+from .report import load
+from .runs import attempt_result, attempts as attempts_of, read_attempt
 
 RESAMPLES = 2000
 
 
 def trajectory_quality(run_dir: Path) -> dict:
     """Process measures recomputed from trace.jsonl. None when the measure has no denominator."""
-    from .report import load
-    tools = [e for e in load(Path(run_dir)) if e["type"] == "tool" and e.get("status") != "bad_arguments"]
+    return _trajectory_quality(load(Path(run_dir)))
+
+
+def _trajectory_quality(events):
+    tools = [e for e in events if e["type"] == "tool" and e.get("status") != "bad_arguments"]
     ok_versions, crashed_versions, seen, repeats, untested = set(), [], set(), 0, 0
     for prev, e in zip([None] + tools[:-1], tools):
         data = e.get("data") or {}
@@ -51,7 +55,14 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, t
     for job_dir in sorted(p for p in Path(batch_dir).iterdir() if p.is_dir() and "__s" in p.name):
         present.add((job_dir.name.rpartition("__s")[0], int(job_dir.name.rpartition("__s")[2])))
         found = attempts_of(job_dir)
-        n, result = (found[-1][0], attempt_result(found[-1][1], tasks)) if found else (0, None)
+        n, result, events = 0, None, []
+        if found:
+            n, path = found[-1]
+            try:
+                events = load(path)
+            except (OSError, RecursionError) as exc:
+                raise ValueError(f"cannot read {path}: {exc}") from exc
+            result, _ = read_attempt(path, tasks, events=events)
         task_id, _, sample = job_dir.name.rpartition("__s")
         unscored, unreadable = [], []
         for i, path in found[:-1]:
@@ -74,7 +85,7 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, t
             row["final_statuses"] = [r["status"] for r in verdict.get("runs", [])]
             row["final_returns"] = [r["mean_return"] for r in verdict.get("runs", [])]
         if result and result.get("scored"):
-            row["quality"] = trajectory_quality(job_dir / f"attempt-{n}")
+            row["quality"] = _trajectory_quality(events)
         rows.append(row)
     for task_id, sample in sorted(set(expected or ()) - present):
         rows.append({"task_id": task_id, "sample": sample, "attempts": 0, "dir": None, "unscored_attempts": [],

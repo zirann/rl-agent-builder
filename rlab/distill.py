@@ -53,6 +53,8 @@ def checked_transcript(row, tasks):
 
 def select(batch_dirs: list[Path], tasks: dict, min_reward: float = 1.0) -> tuple[list[dict], list[dict]]:
     """Return (training examples, manifest of every episode considered with its fate)."""
+    if not 0 <= min_reward <= 1:
+        raise ValueError("min_reward must be in [0, 1]")
     kept, manifest = [], []
     for batch_dir in batch_dirs:
         for row in collect(batch_dir):

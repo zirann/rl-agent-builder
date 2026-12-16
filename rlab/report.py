@@ -52,8 +52,8 @@ def _score(value) -> str:
 
 
 def render(events: list[dict]) -> str:
-    start = next(e for e in events if e["type"] == "start")
     end = next((e for e in events if e["type"] == "end"), {})
+    start = next((e for e in events if e["type"] == "start"), end)
     tools = [e for e in events if e["type"] == "tool"]
     submit = next((e for e in tools if e["name"] == "submit" and e.get("data", {}).get("verdict")), None)
     out = [f"# {start['task_id']} · {start['model']}", "",
@@ -62,6 +62,10 @@ def render(events: list[dict]) -> str:
            + ("" if end.get("scored", True) else " · **unscored** (not the model's fault)"), ""]
     if submit:
         verdict = submit["data"]["verdict"]
+        check = submit["data"].get("learning_check")
+        if check:
+            out += [f"**Learning check · {check['outcome']}** at {check['budget']} steps. "
+                    "This budget sensitivity check does not affect the score.", ""]
         out += ["## Verified final evaluation (hidden episodes)", "",
                 "| Run | Status | Mean return | Score | Training steps |", "|---|---|---:|---:|---:|"]
         out += [f"| {r['name']} | {r['status']} | {fmt(r['mean_return'])} | {_score(r['score'])} | {r['train_steps']} |"

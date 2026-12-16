@@ -160,3 +160,15 @@ def test_indented_program_error_and_stdout_do_not_override_a_verdict():
             + "\nScore: 0.00 (lower of the two runs). Solved: no"
             + "\nOutput of the standard run (first 1500 chars):\n" + false_line)
     assert t.experiment_verdict([call(1, "run_experiment"), result(1, text)], 1) == "no"
+
+
+def test_invalid_adapter_options_fail_before_loading_a_model(tmp_path):
+    for arg, val in [("--lr", "0"), ("--lr", "nan"), ("--lr", "-1"), ("--lr", "inf"),
+                     ("--rank", "0"), ("--max-len", "0")]:
+        result = subprocess.run([sys.executable, "-S", "-B", "cloud/train_lora.py", "--data", "absent",
+                                 "--model", "unused", "--out", str(tmp_path), arg, val, "--dry-run"],
+                                cwd=ROOT, capture_output=True, text=True)
+        assert result.returncode == 2 and arg + " must" in result.stderr
+    result = subprocess.run([sys.executable, "-S", "-B", "cloud/check_render.py", "unused", "absent", "0"],
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 1 and "MAX_LEN must" in result.stderr

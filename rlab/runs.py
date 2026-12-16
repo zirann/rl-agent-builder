@@ -195,6 +195,11 @@ def _dispatch(start, config, task_id, task, regrade):
         if task and (spec["budget"] != task.env.budget or spec["episodes"] != task.env.eval_episodes
                      or (not regrade and score_formula(task.env) not in start["prompt"])):
             raise ValueError("historical budget, episode count or scoring rule differs from selected task")
+        if start.get("harness_version") == "1":
+            # Early records predate intervals. Two registered display variants explicitly hid them.
+            experiment = (config or {}).get("client", {}).get("experiment")
+            spec["interval_format"] = ("masked" if experiment in ("X5 reach-plain", "X5 unreach-plain")
+                                       else "early")
         return spec
     raise ValueError("no task dispatch")
 
@@ -202,7 +207,7 @@ def _dispatch(start, config, task_id, task, regrade):
 def _check_events(events, task_id, sample, config, task, regrade):
     """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
     previous, spec = None, None
-    turn, calls, done, failures = 0, [], None, 0
+    turn, calls, done, failures, version, trials = 0, [], None, 0, 0, 0
     for event in events:
         kind = event["type"]
         if event.get("task_id", task_id) != task_id:
@@ -229,6 +234,9 @@ def _check_events(events, task_id, sample, config, task, regrade):
             if "task_id" not in event:
                 raise ValueError("missing task identifier")
             spec = _dispatch(event, config, task_id, task, regrade)
+            if spec:
+                version = (int(bool(spec["starter"])) if "starter" in spec else
+                           int(not event["prompt"].startswith("# Task: build ")))
         elif kind == "model":
             turn += 1
             if (calls or done or not spec or type(event["turn"]) is not int or event["turn"] != turn
@@ -259,6 +267,18 @@ def _check_events(events, task_id, sample, config, task, regrade):
             if event["status"] == "infra_error":
                 failures += 1
             done = _check_tool(event, failures, spec)
+            if event["status"] == "ok":
+                data = event["data"]
+                version += int(event["name"] == "write_file")
+                empty = event["name"] == "submit" and data.get("verdict") is None
+                if empty and version:
+                    raise ValueError("empty submission after a successful write or starter")
+                if not empty and not _same(data.get("version"), version):
+                    raise ValueError("tool refers to a different file version")
+                if event["name"] == "run_experiment":
+                    trials += 1
+                    if not version or not _same(data.get("trial"), trials):
+                        raise ValueError("invalid experiment sequence")
             if done:
                 calls = []
         elif kind == "transcript":
@@ -313,14 +333,17 @@ def _check_tool(event, failures, spec):
             if "environment" not in spec and any(
                     r["status"] == "ok" and r["eval"]["episodes"] == 10 for r in data["runs"]):
                 trial["episodes"] = 10  # the earlier fixed development list before it matched final evaluation
-            _check_runs(data["runs"], data["verdict"]["runs"], trial)
+            _check_runs(data["runs"], data["verdict"], trial)
         elif name != "submit":
             raise ValueError("unknown successful tool")
     return tool_outcome(event["done"], data, failures)
 
 
-def _check_runs(runs, recorded, spec):
-    """Check the shared facts before any reader can reuse a score. Old trials sometimes hid intervals."""
+def _check_runs(runs, verdict, spec):
+    """Check observed facts before any reader can reuse the original verdict."""
+    recorded = verdict["runs"]
+    early = spec.get("interval_format") == "early" and "close_call" not in verdict
+    masked = spec.get("interval_format") == "masked" and verdict.get("close_call") is False
     by_name = {r["name"]: r for r in runs}
     if len(runs) != 2 or set(by_name) != {"standard", "relabeled"} or len(recorded) != 2:
         raise ValueError("expected both evaluation runs")
@@ -332,8 +355,10 @@ def _check_runs(runs, recorded, spec):
         if result["budget"] != spec["budget"] or (observed["status"] == "ok"
                                                  and result["eval"]["episodes"] != spec["episodes"]):
             raise ValueError("stored runs do not match the task dispatch")
-        if saved.get("interval") is None:
+        if early and "interval" not in saved:
             observed.pop("interval")
+        elif masked and saved["interval"] is None:
+            observed["interval"] = None
         if not _same(observed, {k: saved[k] for k in observed}):
             raise ValueError("the submit event's results and its verdict disagree")
 
@@ -417,7 +442,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dic
             or not _same(reward, verdict.get("reward")) or verdict.get("solved") is not solved
             or type(data.get("version")) is not int or data["version"] < 1):
         raise ValueError("submitted result differs from its verdict or lacks runs")
-    _check_runs(data["runs"], verdict["runs"], spec)
+    _check_runs(data["runs"], verdict, spec)
     # Older runs have no learning check on either side. Never fill in a missing copy.
     fields = ("version", "sha256", "verdict", "learning_check")
     if not _same(final, {k: data[k] for k in fields if k in data}):

@@ -9,6 +9,7 @@ A run's normalized score is clip((mean_return - floor) / (solved - floor), 0, 1)
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 ACTION_NOTE = ("Which action index produces which effect is NOT guaranteed: the evaluation also runs your "
@@ -174,6 +175,11 @@ def adhoc_spec(gym_id: str, kwargs: dict | None = None, solved: float | None = N
                max_episode_steps: int | None = None, train_seconds: int = 60, eval_episodes: int = 20,
                eval_seconds: int = 60) -> EnvSpec:
     """An EnvSpec for any installed Gymnasium environment with supported spaces: measured floor, given threshold."""
+    limits = (budget, train_seconds, eval_episodes, eval_seconds)
+    if max_episode_steps is not None:
+        limits += (max_episode_steps,)
+    if any(type(limit) is not int or limit < 1 for limit in limits):
+        raise ValueError("training and evaluation limits must be positive integers")
     import gymnasium as gym
     kwargs = dict(kwargs or {})
     registered = gym.spec(gym_id)
@@ -184,8 +190,10 @@ def adhoc_spec(gym_id: str, kwargs: dict | None = None, solved: float | None = N
         solved, source = float(registered.reward_threshold), "gymnasium"
     else:
         source = "user"
+    if not math.isfinite(solved):
+        raise ValueError("the success threshold must be finite")
     floor = measure_floor(gym_id, kwargs, steps)["anchor"]
-    if solved <= floor:
+    if not math.isfinite(floor) or solved <= floor:
         raise ValueError(f"solved ({solved}) must exceed the measured floor ({floor})")
     return EnvSpec(gym_id, steps, budget, train_seconds, eval_episodes, eval_seconds, floor=floor, solved=solved,
                    solved_source=source, description=auto_description(gym_id, kwargs, steps), kwargs=kwargs)

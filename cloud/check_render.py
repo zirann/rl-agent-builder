@@ -12,6 +12,8 @@ import train_lora  # noqa: E402
 max_len = int(sys.argv[3]) if len(sys.argv) > 3 else 16384
 targets = sys.argv[4] if len(sys.argv) > 4 else "all"
 weight = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
+if max_len < 1:
+    raise SystemExit("MAX_LEN must be a positive integer")
 if targets not in ("all", "skip-after-solved", "first-solve") or not train_lora.valid_recovery_weight(weight):
     raise SystemExit("TARGETS is all, skip-after-solved or first-solve; RECOVERY_WEIGHT between 1e-9 and 1e9, "
                      "as train_lora.py accepts")  # a pre-flight must not pass what training refuses (Codex)

@@ -19,6 +19,7 @@ from .tasks import DEFAULT_TASKS, evaluation_runs, load_tasks, verify
 
 
 def make_model(spec: str, temperature: float | None, max_tokens: int | None):
+    models.validate_generation(max_tokens, temperature)
     if spec == "deepseek":
         model = models.deepseek(temperature)
     elif spec.startswith("openai:"):
@@ -29,7 +30,7 @@ def make_model(spec: str, temperature: float | None, max_tokens: int | None):
         model = models.Scripted([tuple(s) for s in steps], label="scripted")
     else:
         raise SystemExit(f"unknown model spec {spec!r}: use deepseek, openai:MODEL@URL or scripted:FILE.json")
-    if max_tokens and hasattr(model, "max_tokens"):
+    if max_tokens is not None and hasattr(model, "max_tokens"):
         model.max_tokens = model.config["max_tokens"] = max_tokens
     return model
 
@@ -109,6 +110,7 @@ def preflight(spec, sandbox) -> None:
 
 def cmd_run(args):
     limits = Limits(max_turns=args.max_turns)
+    models.validate_generation(args.max_tokens, args.temperature)
     if bool(args.task) == bool(args.env_id):
         raise SystemExit("give exactly one of --task (from the dataset) or --env-id (any Gymnasium environment)")
     if args.env_id and args.server:
@@ -265,7 +267,7 @@ def main(argv=None):
     def modelopts(p):
         p.add_argument("--model", required=True, help="deepseek | openai:MODEL@URL | scripted:FILE.json")
         p.add_argument("--temperature", type=float)
-        p.add_argument("--max-tokens", type=int)
+        p.add_argument("--max-tokens", type=positive)
         p.add_argument("--max-turns", type=positive, default=30)
         p.add_argument("--out", default="runs")
 
@@ -288,7 +290,7 @@ def main(argv=None):
     p.add_argument("--env-id", help="instead of --task: any installed Gymnasium environment (build task)")
     p.add_argument("--env-kwargs", help="JSON keyword arguments for gymnasium.make, with --env-id")
     p.add_argument("--solved", type=float, help="with --env-id: mean return that counts as solved")
-    p.add_argument("--budget", type=int, default=50_000, help="with --env-id: training env.step calls per run")
+    p.add_argument("--budget", type=positive, default=50_000, help="with --env-id: training env.step calls per run")
     p.add_argument("--no-narrative", action="store_true", help="skip the model-written experiment report")
     p.set_defaults(func=cmd_run)
 

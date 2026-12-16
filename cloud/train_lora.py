@@ -185,6 +185,12 @@ def main():
     args = ap.parse_args()
     if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
         ap.error("--steps must be a positive integer")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        ap.error("--lr must be finite and positive")
+    if args.rank < 1:
+        ap.error("--rank must be a positive integer")
+    if args.max_len < 1:
+        ap.error("--max-len must be a positive integer")
     if not valid_recovery_weight(args.recovery_weight):
         ap.error("--recovery-weight must be between 1e-9 and 1e9")
     if args.accum < 1:  # -1 gave a negative item count and saved an untrained adapter; 0 divided by zero (Codex)

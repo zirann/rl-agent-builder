@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -53,10 +54,18 @@ class Reply:
         return msg
 
 
+def validate_generation(max_tokens, temperature):
+    if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+        raise ValueError("max_tokens must be a positive integer")
+    if temperature is not None and (not math.isfinite(temperature) or temperature < 0):
+        raise ValueError("temperature must be finite and nonnegative")
+
+
 class OpenAIChat:
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, max_tokens: int = 6000,
                  temperature: float | None = None, extra_body: dict | None = None, timeout: float = 300,
                  max_retries: int = 4, label: str | None = None):
+        validate_generation(max_tokens, temperature)
         from openai import OpenAI
 
         key = os.environ.get(api_key_env, "") if api_key_env else "local"

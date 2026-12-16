@@ -1164,3 +1164,145 @@ def test_empty_resource_budgets_fail_at_construction():
         Sandbox(cpus=())
     with pytest.raises(ValueError):
         RLBuilderEnvironment(TASKS, FakeSandbox(), max_tool_calls=0)
+
+
+@pytest.mark.parametrize("command,option", [("run", "--max-tokens"), ("batch", "--max-tokens"),
+                                             ("run", "--budget")])
+def test_bad_model_or_training_budget_stops_before_preflight(monkeypatch, command, option):
+    from rlab import cli
+    visited = []
+    monkeypatch.setattr(cli, "cmd_" + command, lambda a: visited.append(a))
+    extra = ["--env-id", "CartPole-v1"] if command == "run" else []
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit) as status:
+            cli.main([command, "--model", "unused", option, bad, *extra])
+        assert status.value.code == 2 and not visited
+
+
+@pytest.mark.parametrize("kwargs", [{"budget": 0}, {"budget": -1}, {"eval_episodes": 0}, {"solved": float("nan")}])
+def test_adhoc_limits_precede_floor_measurement(monkeypatch, kwargs):
+    from rlab import envs
+    calls = []
+    monkeypatch.setattr(envs, "measure_floor", lambda *a: calls.append(1) or {"anchor": 0})
+    with pytest.raises(ValueError):
+        envs.adhoc_spec("CartPole-v1", **kwargs)
+    assert not calls
+
+
+def test_model_limits_precede_client_construction(monkeypatch):
+    from rlab import cli
+    calls = []
+    monkeypatch.setattr(cli.models, "deepseek", lambda temp: calls.append(1))
+    for temperature, maximum in [(None, 0), (None, -1), (float("nan"), 1), (-1, 1)]:
+        with pytest.raises(ValueError):
+            cli.make_model("deepseek", temperature, maximum)
+    assert not calls
+
+
+def two_versions(root):
+    script = [("w", "write_file", {"content": "# GOOD"}), ("r", "read_file", {}),
+              ("trial", "run_experiment", {}), ("w", "write_file", {"content": "# GOOD 2"}), ("go", "submit", {})]
+    batch(root, lambda: Scripted(script), [("t0", 0)])
+
+
+@pytest.mark.parametrize("tool", ["write_file", "read_file", "run_experiment"])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_no_credit_for_testing_a_future_version(tmp_path, tool, prefix):
+    from rlab.runs import attempt_result
+
+    def edit(events):
+        event = next(e for e in events if e.get("name") == tool)
+        event["data"]["version"] = 2
+        if prefix:
+            del events[events.index(event)+1:]
+
+    two_versions(tmp_path)
+    assert collect(tmp_path)[0]["quality"]["tested_before_submit"] is False
+    path = historical_trace(tmp_path, edit)
+    if prefix:
+        (path / "result.json").unlink()
+    with pytest.raises(ValueError):
+        attempt_result(path)
+
+
+@pytest.mark.parametrize("name", ["run_experiment", "submit"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_null_or_missing_interval_needs_the_old_format(tmp_path, name, missing):
+    def edit(events):
+        data = next(e for e in events if e.get("name") == name)["data"]
+        run = data["verdict"]["runs"][0]
+        if missing:
+            del run["interval"]
+        else:
+            run["interval"] = None
+        if name == "submit":
+            events[-1]["final"]["verdict"] = data["verdict"]
+
+    two_versions(tmp_path)
+    historical_trace(tmp_path, edit)
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+
+
+def test_old_verdict_format_without_intervals_still_loads(tmp_path):
+    def edit(events):
+        events[0]["harness_version"] = "1"
+        for e in events:
+            verdict = (e.get("data") or {}).get("verdict")
+            if verdict:
+                verdict.pop("close_call")
+                for r in verdict["runs"]:
+                    r.pop("interval")
+        submit = next(e for e in events if e.get("name") == "submit")
+        events[-1]["final"]["verdict"] = submit["data"]["verdict"]
+
+    two_versions(tmp_path)
+    historical_trace(tmp_path, edit)
+    assert collect(tmp_path)[0]["solved"]
+
+
+def test_stat_failure_does_not_cancel_adjacent_regrades(tmp_path, monkeypatch):
+    import errno
+    from rlab.regrade import rescore_batch
+    batch(tmp_path, solver, [("t0", 0), ("t1", 0)])
+    stat = Path.stat
+
+    def io_error(p, *a, **kw):
+        if p == tmp_path / "t0__s0":
+            raise OSError(errno.EIO, "unreadable job")
+        return stat(p, *a, **kw)
+
+    monkeypatch.setattr(Path, "stat", io_error)
+    bad, good = rescore_batch(tmp_path, TASKS)["rows"]
+    assert "error" in bad and good["same"] and good["task"] == "t1"
+
+
+def test_use_one_trace_snapshot_for_scoring_and_process_metrics(tmp_path, monkeypatch):
+    two_versions(tmp_path)
+    reads, original = [], Path.read_text
+
+    def count(path, *a, **kw):
+        if path.name == "trace.jsonl":
+            reads.append(path)
+        return original(path, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", count)
+    row, = collect(tmp_path)
+    assert row["quality"]["tested_before_submit"] is False and len(reads) == 1
+
+
+def test_report_labels_the_learning_check_as_a_separate_diagnostic(tmp_path):
+    from rlab.report import load, render
+    batch(tmp_path, solver, [("t0", 0)])
+    events = load(tmp_path / "t0__s0" / "attempt-1")
+    data = next(e for e in events if e.get("name") == "submit")["data"]
+    for outcome in ("independent", "dependent", "unavailable", "inconclusive"):
+        data["learning_check"]["outcome"] = outcome
+        assert f"Learning check · {outcome}" in render(events)
+
+
+def test_invalid_export_cutoff_cannot_silently_select_nothing():
+    from rlab.distill import select
+    for cutoff in [float("nan"), float("inf"), -0.1, 1.1]:
+        with pytest.raises(ValueError):
+            select([], TASKS, cutoff)
