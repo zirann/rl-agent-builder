@@ -1,0 +1,461 @@
+"""Batch runner and metrics: resume, bounded retries of unscored attempts, isolation, concurrency.
+
+Uses a fake sandbox so these tests exercise scheduling logic only; tests/test_episode.py covers Docker.
+"""
+import asyncio
+import json
+import threading
+import time
+
+import pytest
+from pathlib import Path
+
+from rlab.harness import Limits
+from rlab.metrics import collect, compare, summarize
+from rlab.models import ProviderError, Scripted
+from rlab.runs import run_batch
+from rlab.sandbox import JobResult
+from rlab.server import build_app, running
+from rlab.tasks import Task
+
+TASKS = {f"t{i}": Task(f"t{i}", "CliffWalking-v1", "build", "test") for i in range(4)}
+
+
+class FakeSandbox:
+    """'GOOD' in the source solves the task; anything else crashes."""
+    slots = 2
+
+    def run(self, source, env, runs, queue_timeout=0):
+        good = "GOOD" in source
+        out = [{"name": r.name, "relabel": r.relabel, "status": "ok" if good else "code_error",
+                "error": None if good else "Traceback: boom", "train": {"steps": 10, "episodes": 1, "seconds": 0.1, "curve": []},
+                "eval": {"returns": [-13.0] * len(r.eval_seeds), "episodes": len(r.eval_seeds)} if good else None}
+               for r in runs]
+        return JobResult(None, out, 0.0, 0.01, 0)
+
+
+def solver(label="good", delay=0.0, gauge=None):
+    class Model(Scripted):
+        def complete(self, messages, tools):
+            if gauge is not None:
+                with gauge["lock"]:
+                    gauge["now"] += 1
+                    gauge["peak"] = max(gauge["peak"], gauge["now"])
+            time.sleep(delay)
+            if gauge is not None:
+                with gauge["lock"]:
+                    gauge["now"] -= 1
+            return super().complete(messages, tools)
+    return Model([("write", "write_file", {"content": "# GOOD\n"}), ("go", "submit", {})], label=label)
+
+
+def batch(tmp_path, factory, jobs, concurrency=4, retries=2, timeout=60, identity=None, tasks=None):
+    """Runs in a daemon thread with a deadline: an unbounded retry loop fails the test instead of hanging it, even a
+    loop that never yields to the event loop (the pre-fix runner spun that way on an unwritable directory)."""
+    async def go():
+        async with running(build_app(tasks or TASKS, FakeSandbox())) as url:
+            return await run_batch(url, factory, jobs, tmp_path, concurrency, retries, Limits(), log=lambda *_: None,
+                                   identity=identity)
+    box = {}
+
+    def target():
+        try:
+            box["result"] = asyncio.run(go())
+        except BaseException as exc:
+            box["error"] = exc
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        pytest.fail(f"run_batch did not finish within {timeout} s: unbounded retries")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def test_resume_skips_finished_jobs_and_keeps_partial_attempts(tmp_path):
+    first = batch(tmp_path, solver, [("t0", 0), ("t1", 0)])
+    assert [r["solved"] for r in first] == [True, True]
+    crashed = tmp_path / "t2__s0" / "attempt-1"  # simulate a process killed mid-episode
+    crashed.mkdir(parents=True)
+    (crashed / "trace.jsonl").write_text('{"type": "start"}\n')
+    calls = []
+    results = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0), ("t1", 0), ("t2", 0)])
+    assert len(calls) == 1 and all(r["solved"] for r in results)
+    assert (crashed / "trace.jsonl").exists() and not (crashed / "result.json").exists()
+    assert (tmp_path / "t2__s0" / "attempt-2" / "result.json").exists()
+    assert not (tmp_path / "t0__s0" / "attempt-2").exists()
+
+
+def test_unscored_attempts_are_retried_and_preserved(tmp_path):
+    made = []
+
+    class Flaky:
+        label, model, config = "flaky", "flaky", {}
+
+        def complete(self, messages, tools):
+            raise ProviderError("HTTP 503")
+
+    def factory():
+        made.append(1)
+        return Flaky() if len(made) == 1 else solver()
+    result, = batch(tmp_path, factory, [("t0", 0)])
+    assert result["status"] == "submitted" and result["solved"]
+    first = json.loads((tmp_path / "t0__s0" / "attempt-1" / "result.json").read_text())
+    assert first["status"] == "provider_error" and not first["scored"]
+    row, = collect(tmp_path)
+    assert row["attempts"] == 2 and row["unscored_attempts"] == ["provider_error"]
+
+
+def test_retries_are_bounded(tmp_path):
+    class Down:
+        label, model, config = "down", "down", {}
+
+        def complete(self, messages, tools):
+            raise ProviderError("HTTP 503")
+    result, = batch(tmp_path, Down, [("t0", 0)], retries=1)
+    assert result["status"] == "provider_error"
+    assert sorted(p.name for p in (tmp_path / "t0__s0").iterdir()) == ["attempt-1", "attempt-2"]
+
+
+def test_a_crashing_episode_does_not_affect_others(tmp_path):
+    class Buggy:
+        label, model, config = "buggy", "buggy", {}
+
+        def complete(self, messages, tools):
+            raise RuntimeError("unexpected bug in a model adapter")
+    picks = iter([Buggy(), solver(), solver(), Buggy(), Buggy()])
+    results = batch(tmp_path, lambda: next(picks), [("t0", 0), ("t1", 0)], retries=1)
+    by_task = {r["task_id"]: r for r in results}
+    statuses = sorted(r["status"] for r in results)
+    assert statuses in (["harness_error", "submitted"], ["submitted", "submitted"])
+    assert any(r["solved"] for r in by_task.values())
+
+
+def test_concurrency_is_bounded(tmp_path):
+    gauge = {"now": 0, "peak": 0, "lock": threading.Lock()}
+    jobs = [(t, k) for t in TASKS for k in range(2)]
+    results = batch(tmp_path, lambda: solver(delay=0.2, gauge=gauge), jobs, concurrency=3)
+    assert len(results) == 8 and all(r["solved"] for r in results)
+    assert 2 <= gauge["peak"] <= 3
+
+
+def test_metrics_exclude_unscored_and_pair_by_task():
+    rows = [{"task_id": "a", "sample": 0, "scored": True, "reward": 1.0, "solved": True, "status": "submitted",
+             "unscored_attempts": []},
+            {"task_id": "a", "sample": 1, "scored": True, "reward": 0.5, "solved": False, "status": "submitted",
+             "unscored_attempts": []},
+            {"task_id": "b", "sample": 0, "scored": True, "reward": 0.0, "solved": False, "status": "no_submission",
+             "unscored_attempts": ["provider_error"]},
+            {"task_id": "c", "sample": 0, "scored": False, "reward": None, "solved": False, "status": "infra_error",
+             "unscored_attempts": ["infra_error"]}]
+    s = summarize(rows)
+    assert s["scored"] == 3 and s["unscored"] == {"infra_error": 1} and s["solved"]["count"] == 1
+    assert abs(s["reward"]["mean"] - (0.75 + 0.0) / 2) < 1e-9  # task-weighted: task a mean 0.75, task b 0
+    assert s["reward"]["low"] <= s["reward"]["mean"] <= s["reward"]["high"]
+    better = [dict(r, reward=1.0, solved=True) if r["task_id"] == "b" else r for r in rows]
+    c = compare(rows, better)
+    assert c["pairs"] == 3 and c["solved_new_only"] == 1 and c["solved_base_only"] == 0
+    assert c["reward_diff"]["mean"] > 0
+    assert summarize([rows[3]]).get("solved") is None  # zero scored: no rate
+
+
+def test_trajectory_quality_is_recomputed_from_the_trace(tmp_path):
+    from rlab.metrics import trajectory_quality
+
+    def experiment(version, budget, ok):
+        status = "ok" if ok else "code_error"
+        return {"type": "tool", "name": "run_experiment", "status": "ok",
+                "data": {"version": version, "budget": budget,
+                         "verdict": {"runs": [{"status": status}, {"status": status}]}}}
+    events = [{"type": "start"},
+              {"type": "tool", "name": "write_file", "status": "ok", "data": {"version": 1}},
+              experiment(1, 1000, ok=False),
+              {"type": "tool", "name": "write_file", "status": "ok", "data": {"version": 2}},
+              {"type": "tool", "name": "write_file", "status": "ok", "data": {"version": 3}},  # untested overwrite
+              experiment(3, 1000, ok=True),
+              experiment(3, 1000, ok=True),                                                   # identical repeat
+              {"type": "tool", "name": "submit", "status": "ok", "data": {"version": 3, "verdict": {}}},
+              {"type": "end"}]
+    (tmp_path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    q = trajectory_quality(tmp_path)
+    assert q == {"tested_before_submit": True, "crashed_experiments": 1, "crashed_experiments_fixed_later": 1,
+                 "recovered_after_crash": 1.0, "untested_overwrites": 1, "repeated_experiments": 1}
+    events[-2]["data"]["version"] = 2  # submitting the untested version 2
+    (tmp_path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    assert trajectory_quality(tmp_path)["tested_before_submit"] is False
+
+
+def test_test_split_slices_are_derived_from_the_train_split():
+    from rlab.metrics import grouped
+    tasks = {"a": Task("a", "CartPole-v1", "build", "train"),
+             "b": Task("b", "CartPole-v1", "repair", "test", starter="x"),
+             "c": Task("c", "Acrobot-v1", "build", "test")}
+    rows = [{"task_id": t, "sample": 0, "scored": True, "reward": 1.0, "solved": True, "status": "submitted",
+             "unscored_attempts": []} for t in ("a", "b", "c")]
+    g = grouped(rows, tasks)
+    assert g["slice=in-distribution env"]["scored"] == 1 and g["slice=held-out env"]["scored"] == 1
+    assert "slice=in-distribution env" not in {k for k, v in g.items() if v["planned"] == 0}
+
+
+def test_retry_limit_survives_a_resume(tmp_path):
+    class Down:
+        label, model, config = "down", "down", {}
+
+        def complete(self, messages, tools):
+            raise ProviderError("HTTP 503")
+    batch(tmp_path, Down, [("t0", 0)], retries=1)
+    batch(tmp_path, Down, [("t0", 0)], retries=1)  # a resume must not grant fresh retries
+    assert sorted(p.name for p in (tmp_path / "t0__s0").iterdir()) == ["attempt-1", "attempt-2"]
+
+
+def test_missing_jobs_and_excluded_pairs_are_reported(tmp_path):
+    batch(tmp_path, solver, [("t0", 0)])
+    rows = collect(tmp_path, expected=[("t0", 0), ("t1", 0)])
+    assert {r["task_id"]: r["status"] for r in rows} == {"t0": "submitted", "t1": "missing"}
+    s = summarize(rows)
+    assert s["planned"] == 2 and s["scored"] == 1 and s["unscored"] == {"missing": 1}
+    c = compare(rows, [dict(r, scored=True, reward=1.0, solved=True) for r in rows])
+    assert c["pairs"] == 1 and c["excluded"]["unscored_or_missing_in_base"] == 1
+
+
+@pytest.mark.parametrize("pending", ["missing", "unfinished"])
+def test_scorecard_rejects_incomplete_runs(tmp_path, pending):
+    from scripts.scorecard import DATA, outcomes
+
+    csv = tmp_path / "incomplete.csv"
+    csv.write_text((DATA / "episodes.csv").read_text().replace(",no_submission,", f",{pending},", 1))
+    with pytest.raises(ValueError, match="Invalid outcome"):
+        outcomes(csv)
+
+
+def test_decision_profile_counts_a_solved_last_call_and_identical_write_loops(tmp_path):
+    from rlab.metrics import decision_profile
+
+    def episode(name, calls):
+        d = tmp_path / name
+        d.mkdir()
+        lines = [{"type": "tool", "name": tool, "arguments": {"content": content} if tool == "write_file" else {},
+                  "data": {"verdict": {"solved": solved}} if tool == "run_experiment" else {}}
+                 for tool, content, solved in calls]
+        (d / "trace.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        return {"scored": True, "dir": str(d)}
+
+    w, run, ok, sub = ("write_file", "a", None), ("run_experiment", None, False), ("run_experiment", None, True), ("submit", None, None)
+    rows = [episode("stops", [w, ok, sub]), episode("keeps_going", [w, ok, w, ok]), episode("loops", [w] * 5 + [run])]
+    d = decision_profile(rows)
+    assert d["reached_solved_experiment"] == 2 and d["identical_write_loops"] == 1
+    assert d["after_solved"] == {"submit": 1, "write_file": 1, "(episode ended)": 1} and d["submit_after_solved"] == "1/3"
+    assert d["repeated_identical_writes"] == "4/13"  # writes separated by an experiment are not repeats
+
+
+def test_an_unscored_final_attempt_is_not_counted_as_retried():
+    rows = [{"task_id": "a", "status": "submitted", "scored": True, "reward": 1.0, "unscored_attempts": ["provider_error"]},
+            {"task_id": "b", "status": "provider_error", "scored": False, "unscored_attempts": ["provider_error"] * 3},
+            {"task_id": "c", "status": "missing", "scored": False, "unscored_attempts": []}]
+    assert summarize(rows)["retried_unscored_attempts"] == 3
+
+
+class BadSubmitFirst(Scripted):
+    """First reply: submit with arguments that are not JSON (the model's format error)."""
+    def complete(self, messages, tools):
+        if not getattr(self, "sent", False):
+            self.sent = True
+            from rlab.models import Reply, ToolCallRequest
+            return Reply("", [ToolCallRequest("x", "submit", "{")], "tool_calls", "local", 0.0, {})
+        return super().complete(messages, tools)
+
+
+def test_a_bad_submit_call_does_not_lose_the_later_valid_submission(tmp_path):
+    """review 3, S2: the bad call's tool event has no data, and building agent.py from it used to raise KeyError
+    before result.json was written."""
+    steps = [("write", "write_file", {"content": "# GOOD\n"}), ("go", "submit", {})]
+    result, = batch(tmp_path, lambda: BadSubmitFirst(steps), [("t0", 0)], retries=0, timeout=20)
+    attempt = tmp_path / "t0__s0" / "attempt-1"
+    saved = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == saved["status"] == "submitted" and saved["reward"] == 1.0 and saved["bad_arguments"] == 1
+    assert (attempt / "agent.py").read_text() == "# GOOD\n" and (attempt / "report.md").exists()
+
+
+def test_every_failure_path_uses_up_the_retry_limit(tmp_path):
+    """review 3, S2: a factory that raises, and run_to_dir raising after the episode, must not loop forever."""
+    made = []
+
+    def broken_factory():
+        made.append(1)
+        if len(made) > 10:
+            raise SystemExit("unbounded retries")  # the test's own stop, should never trigger
+        raise ConnectionError("model endpoint misconfigured")
+    result, = batch(tmp_path / "factory", broken_factory, [("t0", 0)], retries=2, timeout=20)
+    assert len(made) == 3 and result["status"] == "harness_error" and not result["scored"]
+    assert sorted(p.name for p in (tmp_path / "factory" / "t0__s0").iterdir()) == ["attempt-1", "attempt-2", "attempt-3"]
+
+    import rlab.runs as runs
+    original, calls = runs.run_to_dir, []
+
+    async def exploding(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 10:
+            raise SystemExit("unbounded retries")
+        raise KeyError("data")
+    runs.run_to_dir = exploding
+    try:
+        result, = batch(tmp_path / "raises", solver, [("t0", 0)], retries=1, timeout=20)
+    finally:
+        runs.run_to_dir = original
+    assert len(calls) == 2 and not result["scored"]
+
+
+def test_an_unwritable_run_directory_stops_the_batch(tmp_path):
+    """Retrying cannot fix a disk problem: the batch must stop at once, not loop until the timeout."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        with pytest.raises(Exception) as stopped:
+            batch(locked, solver, [("t0", 0), ("t1", 0)], retries=5, timeout=20)
+    finally:
+        locked.chmod(0o700)
+    assert type(stopped.value).__name__ == "StorageError", repr(stopped.value)
+
+
+def _break_views_fallback(monkeypatch):
+    import rlab.runs as runs
+
+    def load(out):  # the views fail, and so does writing views_error.txt
+        (out / "views_error.txt").mkdir()
+        raise RuntimeError("views broke")
+    monkeypatch.setattr(runs, "load", load)
+
+
+def _raise_after_the_outcome(monkeypatch):
+    import rlab.runs as runs
+
+    def write_views(out):
+        raise RuntimeError("anything after result.json")
+    monkeypatch.setattr(runs, "write_views", write_views)
+
+
+@pytest.mark.parametrize("breakage", [_break_views_fallback, _raise_after_the_outcome])
+def test_an_outcome_on_disk_is_never_rerun(tmp_path, monkeypatch, breakage):
+    """Independent review of candidate 5: a failure after result.json used to send the job to a fresh attempt, so a
+    scored outcome was redrawn."""
+    breakage(monkeypatch)
+    calls = []
+    result, = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0)], retries=2, timeout=20)
+    assert result["status"] == "submitted" and result["solved"] and len(calls) == 1
+    assert sorted(p.name for p in (tmp_path / "t0__s0").iterdir()) == ["attempt-1"]
+
+
+def test_a_trace_that_cannot_be_written_stops_the_batch(tmp_path, monkeypatch):
+    """Independent review of candidate 5: an OSError from the trace used to become a lost attempt and a retry."""
+    real_open = Path.open
+
+    class FullDisk:
+        def __init__(self, f):
+            self.f, self.writes = f, 0
+
+        def write(self, text):
+            self.writes += 1
+            if self.writes > 2:
+                raise OSError(28, "No space left on device")
+            return self.f.write(text)
+
+        def flush(self):
+            self.f.flush()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+    def open_(self, mode="r", *args, **kwargs):
+        f = real_open(self, mode, *args, **kwargs)
+        return FullDisk(f) if self.name == "trace.jsonl" else f
+    monkeypatch.setattr(Path, "open", open_)
+    with pytest.raises(Exception) as stopped:
+        batch(tmp_path, solver, [("t0", 0)], retries=2, timeout=20)
+    assert type(stopped.value).__name__ == "StorageError", repr(stopped.value)
+    job = tmp_path / "t0__s0"
+    assert sorted(p.name for p in job.iterdir()) == ["attempt-1"] and not (job / "attempt-1" / "result.json").exists()
+
+
+def test_an_attempt_lost_without_an_outcome_counts_after_a_resume(tmp_path, monkeypatch):
+    """Independent review of candidate 5: a lost attempt was counted only in memory, so every resume rerun it."""
+    import rlab.runs as runs
+    calls = []
+
+    async def exploding(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 10:
+            raise SystemExit("unbounded retries")
+        raise KeyError("data")
+    monkeypatch.setattr(runs, "run_to_dir", exploding)
+    for _ in range(3):
+        result, = batch(tmp_path, solver, [("t0", 0)], retries=1, timeout=20)
+        assert result["status"] == "harness_error" and not result["scored"]
+    assert len(calls) == 2
+
+
+def test_an_outcome_is_kept_when_cancelled_while_the_session_closes(tmp_path, monkeypatch):
+    """Independent review of candidate 5: a StorageError elsewhere cancels the batch's other episodes; one that had
+    finished but was still closing its session lost its outcome, and a resume redrew it."""
+    import rlab.runs as runs
+
+    class Closing(runs.GenericEnvClient):
+        async def __aexit__(self, *exc):
+            await super().__aexit__(*exc)
+            raise asyncio.CancelledError
+    monkeypatch.setattr(runs, "GenericEnvClient", Closing)
+
+    async def go():
+        async with running(build_app(TASKS, FakeSandbox())) as url:
+            with pytest.raises(asyncio.CancelledError):
+                await runs.run_to_dir(url, solver(), "t0", tmp_path / "a")
+    asyncio.run(go())
+    saved = json.loads((tmp_path / "a" / "result.json").read_text())
+    assert saved["status"] == "submitted" and saved["reward"] == 1.0
+
+
+def test_a_batch_refuses_to_resume_under_another_configuration(tmp_path):
+    """review 3, I8: resuming E4's directory with another model returned its 42 old results without running any."""
+    from rlab.runs import ConfigMismatch
+    first = batch(tmp_path, solver, [("t0", 0)], identity={"model": "a"})
+    assert first[0]["solved"]
+    manifest = json.loads((tmp_path / "batch.json").read_text())
+    assert manifest["config"]["client"] == {"model": "a"} and manifest["config"]["server"]["tasks"]
+    made = []
+    with pytest.raises(ConfigMismatch, match="client"):
+        batch(tmp_path, lambda: made.append(1) or solver(), [("t0", 0), ("t1", 0)], identity={"model": "b"})
+    other_tasks = {**TASKS, "t9": Task("t9", "CliffWalking-v1", "build", "test")}
+    with pytest.raises(ConfigMismatch, match="server"):
+        batch(tmp_path, lambda: made.append(1) or solver(), [("t0", 0)], identity={"model": "a"}, tasks=other_tasks)
+    assert made == []
+    again = batch(tmp_path, lambda: made.append(1) or solver(), [("t0", 0), ("t1", 0)], identity={"model": "a"})
+    assert len(made) == 1 and all(r["solved"] for r in again)  # same configuration: only the new job runs
+
+
+def test_a_directory_without_a_manifest_is_not_resumed(tmp_path):
+    from rlab.runs import ConfigMismatch
+    batch(tmp_path, solver, [("t0", 0)])  # no identity: the library call of old, writes no manifest
+    with pytest.raises(ConfigMismatch, match="no batch.json"):
+        batch(tmp_path, solver, [("t0", 0)], identity={"model": "a"})
+
+
+def test_the_concurrency_check_detects_swapped_results():
+    """review 3, I10: the old check had two programs, so results swapped two places apart still matched. Every
+    observable is now unique per session, and a shifted match must fail for every session."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("reliability", Path(__file__).parent.parent / "scripts" / "reliability.py")
+    rel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rel)
+    n = 8
+    expected = [rel.session_expectation(k) for k in range(n)]
+    observed = [{"sha256": e["sha256"], "reward": e["reward"], "logs": [f"... {e['tag']}\n"] * 4,
+                 "steps": [e["steps"]] * 4, "returns": [e["return"]] * 10, "runs": 4} for e in expected]
+    assert all(rel.session_mismatches(observed[k], expected[k]) == [] for k in range(n))
+    for shift in (1, 2, 5):
+        assert all(rel.session_mismatches(observed[k], expected[(k + shift) % n]) for k in range(n))
+    mixed = dict(observed[0], returns=observed[1]["returns"])  # one field from another session is enough
+    assert rel.session_mismatches(mixed, expected[0]) == ["returns"]

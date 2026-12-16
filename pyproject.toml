@@ -1,0 +1,22 @@
+[project]
+name = "rlab"
+version = "0.1.0"
+description = "RL Agent Builder: an OpenEnv environment where language models write, test and submit classic RL training code"
+requires-python = ">=3.11"
+dependencies = [
+    "openenv-core==0.3.0",
+    "gymnasium==1.2.3",
+    "numpy==2.4.6",
+    "hypercorn==0.18.0",
+    "openai==3.69.1",
+]
+
+[project.scripts]
+rlab = "rlab.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["rlab*"]

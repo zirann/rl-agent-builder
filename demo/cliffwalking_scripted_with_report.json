@@ -1,0 +1,38 @@
+[
+ [
+  "SCRIPTED DEMO. Start with tabular Q-learning (Sutton & Barto 6.5).",
+  "write_file",
+  {
+   "content": "\"\"\"Tabular Q-learning for CliffWalking with the Sutton & Barto Example 6.6 settings:\nepsilon 0.1 (constant), alpha 0.5, gamma 1, Q = 0. Greedy policy returned.\nTruncation (harness TimeLimit of 200) bootstraps; only termination cuts the target.\"\"\"\nimport numpy as np\n\n\nclass GreedyPolicy:\n    def __init__(self, q):\n        self.q = q\n\n    def act(self, obs):\n        return int(np.argmax(self.q[int(obs)]))\n\n\ndef train(env, budget, seed, alpha=0.5, gamma=1.0, eps_start=0.1, eps_end=0.1):\n    rng = np.random.default_rng(seed)\n    n_actions = env.action_space.n\n    q = np.zeros((env.observation_space.n, n_actions))\n\n    def choose(s, step):\n        eps = max(eps_end, eps_start - (eps_start - eps_end) * step / (0.5 * budget))\n        return int(rng.integers(n_actions)) if rng.random() < eps else int(np.argmax(q[s]))\n\n    s = env.reset(seed=seed)\n    for step in range(budget):\n        a = choose(s, step)\n        s2, r, terminated, truncated, _ = env.step(a)\n        target = r if terminated else r + gamma * np.max(q[s2])\n        q[s, a] += alpha * (target - q[s, a])\n        if terminated or truncated:\n            s2, _ = env.reset()\n        s = s2\n    return GreedyPolicy(q)\n"
+  }
+ ],
+ [
+  "SCRIPTED DEMO. Quick check with a small budget before spending the full one.",
+  "run_experiment",
+  {
+   "budget": 2000
+  }
+ ],
+ [
+  "SCRIPTED DEMO. The error points at indexing with the reset() result: reset returns (obs, info).",
+  "write_file",
+  {
+   "content": "\"\"\"Tabular Q-learning for CliffWalking with the Sutton & Barto Example 6.6 settings:\nepsilon 0.1 (constant), alpha 0.5, gamma 1, Q = 0. Greedy policy returned.\nTruncation (harness TimeLimit of 200) bootstraps; only termination cuts the target.\"\"\"\nimport numpy as np\n\n\nclass GreedyPolicy:\n    def __init__(self, q):\n        self.q = q\n\n    def act(self, obs):\n        return int(np.argmax(self.q[int(obs)]))\n\n\ndef train(env, budget, seed, alpha=0.5, gamma=1.0, eps_start=0.1, eps_end=0.1):\n    rng = np.random.default_rng(seed)\n    n_actions = env.action_space.n\n    q = np.zeros((env.observation_space.n, n_actions))\n\n    def choose(s, step):\n        eps = max(eps_end, eps_start - (eps_start - eps_end) * step / (0.5 * budget))\n        return int(rng.integers(n_actions)) if rng.random() < eps else int(np.argmax(q[s]))\n\n    s, _ = env.reset(seed=seed)\n    for step in range(budget):\n        a = choose(s, step)\n        s2, r, terminated, truncated, _ = env.step(a)\n        target = r if terminated else r + gamma * np.max(q[s2])\n        q[s, a] += alpha * (target - q[s, a])\n        if terminated or truncated:\n            s2, _ = env.reset()\n        s = s2\n    return GreedyPolicy(q)\n"
+  }
+ ],
+ [
+  "SCRIPTED DEMO. Full-budget experiment in both labelings.",
+  "run_experiment",
+  {}
+ ],
+ [
+  "SCRIPTED DEMO. Solved on development episodes in both labelings; submit.",
+  "submit",
+  {}
+ ],
+ [
+  "SCRIPTED DEMO REPORT. Objective: a CliffWalking learner that works under both action labelings. Experiment 1 (version 1) crashed: reset() returns (obs, info) and the program indexed the tuple. Version 2 unpacks it; experiment 2 solved both labelings, so version 2 was submitted. Method: tabular Q-learning with epsilon-greedy exploration (Sutton & Barto 6.5). Limitation: tuned for a deterministic grid; a slippery variant would need more exploration.",
+  null,
+  null
+ ]
+]

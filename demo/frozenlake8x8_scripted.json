@@ -1,0 +1,19 @@
+[
+ [
+  "SCRIPTED DEMO. Model-based RL: count transitions under random exploration, then value iteration.",
+  "write_file",
+  {
+   "content": "\"\"\"Model-based reinforcement learning for FrozenLake: estimate the transition probabilities and rewards\nfrom visit counts gathered with random exploration, then plan with value iteration on that model.\"\"\"\nimport numpy as np\n\n\nclass GreedyPolicy:\n    def __init__(self, q):\n        self.q = q\n\n    def act(self, obs):\n        return int(np.argmax(self.q[int(obs)]))\n\n\ndef train(env, budget, seed, gamma=0.99, sweeps=500):\n    rng = np.random.default_rng(seed)\n    n_states, n_actions = env.observation_space.n, env.action_space.n\n    counts = np.zeros((n_states, n_actions, n_states))\n    reward_sum = np.zeros((n_states, n_actions, n_states))\n    terminal = np.zeros(n_states, dtype=bool)\n    s, _ = env.reset(seed=seed)\n    for _ in range(budget):\n        a = int(rng.integers(n_actions))\n        s2, r, terminated, truncated, _ = env.step(a)\n        counts[s, a, s2] += 1\n        reward_sum[s, a, s2] += r\n        if terminated:\n            terminal[s2] = True\n        if terminated or truncated:\n            s2, _ = env.reset()\n        s = s2\n    p = counts / np.maximum(counts.sum(axis=2, keepdims=True), 1)\n    r = reward_sum / np.maximum(counts, 1)\n    v = np.zeros(n_states)\n    for _ in range(sweeps):\n        q = (p * (r + gamma * np.where(terminal, 0.0, v))).sum(axis=2)\n        v = q.max(axis=1)\n    return GreedyPolicy(q)\n"
+  }
+ ],
+ [
+  "SCRIPTED DEMO. Test both labelings.",
+  "run_experiment",
+  {}
+ ],
+ [
+  "SCRIPTED DEMO. Submit.",
+  "submit",
+  {}
+ ]
+]
