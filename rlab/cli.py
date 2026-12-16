@@ -12,7 +12,7 @@ from pathlib import Path
 from . import models
 from .harness import HARNESS_VERSION, Limits
 from .report import load, render
-from .runs import run_batch, run_to_dir
+from .runs import check_dispatch, run_batch, run_to_dir, server_identity
 from .sandbox import Sandbox
 from .server import build_app, running, serve_forever
 from .tasks import DEFAULT_TASKS, evaluation_runs, load_tasks, verify
@@ -108,6 +108,7 @@ def preflight(spec, sandbox) -> None:
 
 
 def cmd_run(args):
+    limits = Limits(max_turns=args.max_turns)
     if bool(args.task) == bool(args.env_id):
         raise SystemExit("give exactly one of --task (from the dataset) or --env-id (any Gymnasium environment)")
     if args.env_id and args.server:
@@ -122,7 +123,9 @@ def cmd_run(args):
 
     async def go():
         async with environment(args, tasks) as url:
-            return await run_to_dir(url, model, args.task, out, Limits(max_turns=args.max_turns),
+            if args.server:
+                check_dispatch(await asyncio.to_thread(server_identity, url), {args.task: tasks[args.task].dispatch()})
+            return await run_to_dir(url, model, args.task, out, limits,
                                     write_narrative=not args.no_narrative)
     summary = asyncio.run(go())
     print((out / "report.md").read_text())
@@ -146,18 +149,19 @@ def cmd_batch(args):
         raise SystemExit("batch: no matching tasks or requested task absent from the selected split")
     if args.samples < 1 or args.concurrency < 1 or args.retries < 0:
         raise SystemExit("batch: samples and concurrency must be positive, retries must be nonnegative")
+    limits = Limits(max_turns=args.max_turns)
     jobs = [(t.id, k) for t in selected for k in range(args.samples)]
     print(f"{len(jobs)} episodes ({len(selected)} tasks x {args.samples} samples), concurrency {args.concurrency}")
 
     factory = model_factory(args.model, args.temperature, args.max_tokens)
     probe = factory()
     identity = {"model": args.model, "model_config": probe.config,  # base URL and sampling; never the API key
-                "harness": HARNESS_VERSION}  # the client's code: with --server, the server digest does not cover it
+                "dispatch": {t.id: t.dispatch() for t in selected}, "harness": HARNESS_VERSION}  # the client's code: with --server, the server digest does not cover it
 
     async def go():
         async with environment(args, tasks) as url:
             return await run_batch(url, factory, jobs,
-                                   Path(args.out), args.concurrency, args.retries, Limits(max_turns=args.max_turns),
+                                   Path(args.out), args.concurrency, args.retries, limits,
                                    identity=identity)
     results = asyncio.run(go())
     scored = [r for r in results if r.get("scored")]
@@ -209,12 +213,12 @@ def cmd_regrade(args):
 def cmd_summarize(args):
     from .metrics import collect, compare, grouped, markdown
     tasks = load_tasks(args.tasks)
-    rows = collect(Path(args.batch_dir))
+    rows = collect(Path(args.batch_dir), tasks=tasks)
     groups = grouped(rows, tasks)
     out = {"batch": args.batch_dir, "groups": groups}
     text = markdown(args.name or Path(args.batch_dir).name, groups)
     if args.compare:
-        out["paired_vs"] = {"base": args.compare, **compare(collect(Path(args.compare)), rows)}
+        out["paired_vs"] = {"base": args.compare, **compare(collect(Path(args.compare), tasks=tasks), rows)}
         p = out["paired_vs"]
         text += (f"\nPaired with {args.compare}: {p['pairs']} pairs over {p['tasks']} tasks; solved only in base "
                  f"{p['solved_base_only']}, only here {p['solved_new_only']}, both {p['solved_both']}, neither "

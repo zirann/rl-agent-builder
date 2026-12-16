@@ -22,8 +22,18 @@ _ENTROPY = random.SystemRandom()
 DEFAULT_IMAGE = "rlab-sandbox:4"
 IMAGE = os.environ.get("RLAB_SANDBOX_IMAGE", DEFAULT_IMAGE)
 MAX_SOURCE_BYTES = 64_000
+QUEUE_SECONDS = 900       # cumulative queue allowance for the submit and its optional diagnostic
+CLEANUP_SECONDS = 30
 STARTUP_SECONDS = 30      # container start
 RUN_STARTUP_SECONDS = 30  # inside a run: interpreters, Gymnasium, environments, until agent.py is about to compile
+
+
+def response_timeout():
+    """Allow for both mappings of both passes, cleanup, and a 30-second message margin."""
+    from .envs import ENVS
+    compute = max(env.train_seconds + env.eval_seconds for env in ENVS.values())
+    per_run = STARTUP_SECONDS + RUN_STARTUP_SECONDS + compute + CLEANUP_SECONDS
+    return QUEUE_SECONDS + 4 * per_run + 30
 
 
 def clean(value):
@@ -78,7 +88,7 @@ class Sandbox:
             self.image,
         ]
 
-    def run(self, source: str, env: dict, runs: list[Run], queue_timeout: float = 900) -> JobResult:
+    def run(self, source: str, env: dict, runs: list[Run], queue_timeout: float = QUEUE_SECONDS) -> JobResult:
         """Blocking. Safe to call from many threads; waits for a free CPU slot first."""
         if len(source.encode()) > MAX_SOURCE_BYTES:
             raise ValueError(f"source exceeds {MAX_SOURCE_BYTES} bytes")
@@ -138,7 +148,7 @@ class Sandbox:
             return f"sandbox exited with {proc.returncode} without a result: {stderr}", []
 
     def remove(self, name: str) -> None:
-        subprocess.run([self.docker, "rm", "-f", name], capture_output=True, timeout=30)
+        subprocess.run([self.docker, "rm", "-f", name], capture_output=True, timeout=CLEANUP_SECONDS)
 
     def remove_orphans(self, older_than_s: float = 0) -> list[str]:
         """Remove sandbox containers left behind by a crashed process (label-scoped, age-gated)."""

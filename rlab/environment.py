@@ -17,7 +17,7 @@ from openenv.core.env_server.interfaces import Environment
 from openenv.core.env_server.types import Action, Observation, State
 
 from .evaluation import learning_check, list_checks
-from .sandbox import MAX_SOURCE_BYTES, Sandbox
+from .sandbox import MAX_SOURCE_BYTES, QUEUE_SECONDS, Sandbox
 from .tasks import ResultMismatch, Task, evaluation_runs, verify
 
 MAX_TOOL_CALLS = 20
@@ -325,7 +325,8 @@ class RLBuilderEnvironment(Environment):
                      + (" (a close call: within the ± range of the threshold)" if verdict.get("close_call") else ""))
         # Beside the verdict, never inside it: does the solve depend on training? (rlab.evaluation.learning_check)
         learning = (learning_check(self.sandbox, self.task, self.source,
-                                   evaluation_runs(self.task, "final", salt=self.salt, episode=self.episode_seed))
+                                   evaluation_runs(self.task, "final", salt=self.salt, episode=self.episode_seed),
+                                   queue_timeout=max(0.0, QUEUE_SECONDS - job.queue_seconds))
                     if verdict["solved"] else None)
         return self._result("submit", "ok", "\n".join(lines), done=True, reward=verdict["reward"],
                             data={"end_reason": "submitted", "version": self.version, "verdict": verdict,

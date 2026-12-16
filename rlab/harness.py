@@ -41,6 +41,10 @@ class Limits:
     max_turns: int = 30            # model replies, including replies without a valid tool call
     max_calls_per_turn: int = 2
 
+    def __post_init__(self):
+        if any(type(x) is not int or x < 1 for x in (self.max_turns, self.max_calls_per_turn)):
+            raise ValueError("turn and tool limits must be positive integers")
+
 
 def parse_arguments(raw: str | None) -> dict:
     """A tool call's arguments as a JSON object. Raises on anything else, which is the model's format error."""

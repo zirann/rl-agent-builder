@@ -48,6 +48,10 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
                        "data": {"source": SOURCE, "end_reason": "submitted", "version": 1,
                                 "runs": runs or full_runs(), "verdict": verdict, "sha256": DIGEST}})
         end["final"] = {"version": 1, "verdict": verdict, "sha256": DIGEST}
+    else:
+        events[0]["limits"]["max_turns"] = 1
+        events.append({"type": "model", "turn": 1, "tool_calls": [], "usage": {}, "finish_reason": "stop"})
+        end.update(turns=1, end_reason="max_turns")
     path = batch / f"{task.id}__s{sample}" / f"attempt-{attempt}"
     path.mkdir(parents=True)
     (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [end] * ended))

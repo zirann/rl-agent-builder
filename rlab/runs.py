@@ -21,6 +21,7 @@ from openenv.core.generic_client import GenericEnvClient
 
 from .harness import Limits, parse_arguments, run_episode, tool_outcome
 from .report import load, narrative, render
+from .sandbox import response_timeout
 from .tasks import run_facts
 
 UNSCORED = ("provider_error", "infra_error", "harness_error")
@@ -101,7 +102,7 @@ async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = 
     with trace:
         try:
             try:
-                async with GenericEnvClient(base_url=url, message_timeout_s=900, connect_timeout_s=30) as client:
+                async with GenericEnvClient(base_url=url, message_timeout_s=response_timeout(), connect_timeout_s=30) as client:
                     summary = await run_episode(client, model, task_id, record, limits)
             except StorageError:
                 raise
@@ -290,6 +291,11 @@ def _check_tool(event, failures, spec):
         elif name == "run_experiment":
             if type(data["version"]) is not int or not 0 < data["budget"] <= spec["budget"]:
                 raise ValueError("invalid experiment result")
+            requested = event["arguments"].get("budget")
+            if requested is None:
+                requested = spec["budget"]
+            if type(requested) is not int or data["budget"] != requested:
+                raise ValueError("experiment budget differs from the requested budget")
             # Historical development lists could differ in length from the hidden list.
             if "environment" in spec:
                 _check_runs(data["runs"], data["verdict"]["runs"], {**spec, "budget": data["budget"]})
@@ -315,6 +321,27 @@ def _check_runs(runs, recorded, spec):
             observed.pop("interval")
         if not _same(observed, {k: saved[k] for k in observed}):
             raise ValueError("the submit event's results and its verdict disagree")
+
+
+def _check_miss(events, end):
+    """A scored miss requires a real, exhausted resource: tools, context or charged replies."""
+    limit = events[0]["limits"]["max_turns"]
+    if type(limit) is not int or limit < 1:
+        raise ValueError("invalid turn budget")
+    replies = sum(e["type"] == "model" for e in events)
+    last = next(e for e in reversed(events) if e["type"] not in ("end", "transcript"))
+    # An episode ending inside a tool group never reaches the refund at the end of that turn.
+    refunded = len({e["turn"] for e in events if e["type"] == "tool" and e["status"] == "infra_error"
+                    and not (last.get("done") and last.get("turn") == e["turn"])})
+    charged = replies - refunded
+    context = last["type"] == "context_limit"
+    exhausted = last["type"] == "tool" and last.get("done") and last["data"]["end_reason"] == "tool_budget_exhausted"
+    reason = "context_limit" if context else None if exhausted else "max_turns"
+    if (not replies or type(end.get("turns")) is not int or charged > limit or (context and charged >= limit)
+            or (reason == "max_turns" and charged != limit)
+            or end.get("end_reason") != reason or end.get("turns") != replies + int(context)
+            or end.get("refunded_replies", 0) != refunded):
+        raise ValueError("no evidence for the recorded no_submission outcome")
 
 
 def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dict | None:
@@ -353,6 +380,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dic
     if type(reward) not in (int, float) or not 0 <= reward <= 1 or type(solved) is not bool:
         raise ValueError("invalid score or solved flag")
     if not submits:
+        _check_miss(events, end)
         if reward != 0 or solved or final is not None:
             raise ValueError("nonzero or submitted outcome without a submission")
         return None
@@ -436,8 +464,8 @@ def read_attempt(attempt: Path, tasks=None, *, events=None) -> tuple[dict | None
         raise ValueError(f"cannot verify {attempt}: {exc}") from exc
 
 
-def attempt_result(attempt: Path) -> dict | None:
-    return read_attempt(attempt)[0]
+def attempt_result(attempt: Path, tasks=None) -> dict | None:
+    return read_attempt(attempt, tasks)[0]
 
 
 def attempts(job_dir: Path) -> list[tuple[int, Path]]:
@@ -472,6 +500,12 @@ class ConfigMismatch(RuntimeError):
 def server_identity(url: str) -> dict:
     with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=30) as response:
         return json.loads(response.read()).get("rlab") or {}
+
+
+def check_dispatch(server, selected):
+    for key, spec in selected.items():
+        if not _same(server.get("dispatch", {}).get(key), spec):
+            raise ConfigMismatch(f"server task {key!r} differs from the local task, or has no dispatch information")
 
 
 def check_manifest(out: Path, config: dict) -> None:
@@ -556,6 +590,9 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
     config = None
     if identity is not None:  # what produced these results: refuse to mix configurations on resume
         server = await asyncio.to_thread(server_identity, url)
+        if "dispatch" in identity:
+            check_dispatch(server, identity["dispatch"])
+            identity = {k: v for k, v in identity.items() if k != "dispatch"}  # selection may grow on resume
         config = {"server": server, "client": identity, "limits": dict(limits.__dict__)}
         check_manifest(out, config)
     elif (out / "batch.json").exists():

@@ -151,6 +151,10 @@ def resolve_model(name):
     from huggingface_hub import snapshot_download
     return snapshot_download(repo_id=name)
 
+def valid_recovery_weight(weight):
+    return 1e-9 <= weight <= 1e9
+
+
 def training_items(examples: int, steps: int | None, accum: int, epochs: float) -> int:
     """Examples drawn for training: steps x accum, or a share of an epoch. Zero items would mean no optimizer step and,
     in the scheduler, a division by zero after the model had loaded (Codex: one example with --epochs 0.5)."""
@@ -181,7 +185,7 @@ def main():
     args = ap.parse_args()
     if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
         ap.error("--steps must be a positive integer")
-    if not 1e-9 <= args.recovery_weight <= 1e9:
+    if not valid_recovery_weight(args.recovery_weight):
         ap.error("--recovery-weight must be between 1e-9 and 1e9")
     if args.accum < 1:  # -1 gave a negative item count and saved an untrained adapter; 0 divided by zero (Codex)
         ap.error("--accum must be a positive integer")

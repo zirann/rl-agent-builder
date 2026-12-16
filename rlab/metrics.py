@@ -44,19 +44,19 @@ def trajectory_quality(run_dir: Path) -> dict:
             "untested_overwrites": untested, "repeated_experiments": repeats}
 
 
-def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None) -> list[dict]:
+def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, tasks=None) -> list[dict]:
     """One row per job. With `expected`, jobs that never started appear as status "missing" (unscored)."""
     rows = []
     present = set()
     for job_dir in sorted(p for p in Path(batch_dir).iterdir() if p.is_dir() and "__s" in p.name):
         present.add((job_dir.name.rpartition("__s")[0], int(job_dir.name.rpartition("__s")[2])))
         found = attempts_of(job_dir)
-        n, result = (found[-1][0], attempt_result(found[-1][1])) if found else (0, None)
+        n, result = (found[-1][0], attempt_result(found[-1][1], tasks)) if found else (0, None)
         task_id, _, sample = job_dir.name.rpartition("__s")
         unscored, unreadable = [], []
         for i, path in found[:-1]:
             try:
-                prior = attempt_result(path)
+                prior = attempt_result(path, tasks)
             except ValueError:
                 unreadable.append(i)
                 continue

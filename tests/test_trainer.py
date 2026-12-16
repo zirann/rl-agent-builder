@@ -70,7 +70,7 @@ def test_a_non_positive_accumulation_or_epoch_count_is_refused(tmp_path):
 
 
 def test_the_render_check_refuses_what_training_refuses(tmp_path):
-    for targets, weight in (("bogus", "1"), ("all", "-1"), ("all", "0"), ("first-solve", "nan")):
+    for targets, weight in (("bogus", "1"), ("all", "-1"), ("all", "0"), ("first-solve", "nan"), ("all", "1e-10"), ("all", "1e10")):
         out = subprocess.run([sys.executable, "-B", "cloud/check_render.py", "tok", str(tmp_path / "none.jsonl"), "100",
                               targets, weight], cwd=ROOT, capture_output=True, text=True)
         assert out.returncode == 1 and "TARGETS is all" in out.stderr, (targets, weight, out.stderr[-300:])

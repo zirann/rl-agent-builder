@@ -572,14 +572,12 @@ def test_a_batch_reads_its_script_once(tmp_path, monkeypatch):
 def test_an_end_event_followed_by_more_events_is_not_an_outcome(tmp_path):
     """Codex (fourth public review): resume took any end event, read from the back, even with events after it."""
     from rlab.runs import attempt_result
+    end, = batch(tmp_path, lambda: Scripted([("wait", None, None)] * 30), [("t0", 0)])
     attempt = tmp_path / "t0__s0" / "attempt-1"
-    attempt.mkdir(parents=True)
-    end = {"type": "end", "task_id": "t0", "status": "no_submission", "scored": True, "reward": 0.0, "solved": False}
-    events = [start_event("t0"), end]
-    (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    events = list(map(json.loads, (attempt / "trace.jsonl").read_text().splitlines()))
     assert attempt_result(attempt) == end
     (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [{"type": "start", "task_id": "t0"}]))
-    with pytest.raises(ValueError, match="end event"):
+    with pytest.raises(ValueError, match="end event|checksum"):
         attempt_result(attempt)
 
 
@@ -760,6 +758,12 @@ def test_job_is_bound_to_its_dispatch_and_model_calls(tmp_path, damage):
             else:
                 run["eval"]["episodes"] *= 2
                 run["eval"]["returns"] *= 2
+    # Exercise semantic checks as well as the separate tests of event checksums.
+    for event in events:
+        event.pop("sample", None)
+        event.pop("event_sha256", None)
+    if events[-1]["type"] == "end":
+        (d / "result.json").write_text(json.dumps(events[-1]))
     trace.write_text("".join(json.dumps(e) + "\n" for e in events))
     calls = []
     outcome, = batch(tmp_path, lambda: calls.append(1) or solver(), jobs, identity=identity)
@@ -869,8 +873,10 @@ def test_unreadable_prior_is_visible_in_cli_summary(tmp_path, capsys):
     d.mkdir()
     (d / "trace.jsonl").write_text("{")
     capsys.readouterr()
+    catalog = tmp_path / "tasks.jsonl"
+    catalog.write_text(json.dumps(TASKS["t0"].__dict__) + "\n")
     with pytest.raises(SystemExit) as status:
-        main(["summarize", str(tmp_path)])
+        main(["summarize", str(tmp_path), "--tasks", str(catalog)])
     assert status.value.code == 0
     summary = json.loads((tmp_path / "summary.json").read_text())["groups"]["all"]
     assert summary["unreadable_prior_attempts"] == ["t0__s0/attempt-1"]
@@ -910,3 +916,102 @@ def test_batch_configuration_is_bound_even_when_model_names_match(tmp_path):
     path.unlink()
     with pytest.raises(ValueError):
         attempt_result(attempt)
+
+def test_a_legacy_zero_must_have_an_explanation(tmp_path):
+    from rlab.runs import attempt_result
+    d = tmp_path / "t0__s0" / "attempt-1"
+    d.mkdir(parents=True)
+    end = {"type": "end", "task_id": "t0", "status": "no_submission", "scored": True, "reward": 0, "solved": False}
+    (d / "trace.jsonl").write_text(json.dumps(start_event("t0")) + "\n" + json.dumps(end) + "\n")
+    with pytest.raises(ValueError):
+        attempt_result(d)
+
+
+@pytest.mark.parametrize("on_base", [True, False])
+def test_summary_binds_both_batches_to_selected_tasks(tmp_path, on_base):
+    from rlab.cli import main
+    tasks_file = tmp_path / "selected.jsonl"
+    tasks_file.write_text(json.dumps(TASKS["t0"].__dict__) + "\n")
+    other = {"t0": Task("t0", TASKS["t0"].env_id, "build", "train")}
+    batch(tmp_path / "base", solver, [("t0", 0)], tasks=other if on_base else TASKS)
+    batch(tmp_path / "new", solver, [("t0", 0)], tasks=TASKS if on_base else other)
+    with pytest.raises(ValueError):
+        main(["summarize", str(tmp_path / "new"), "--compare", str(tmp_path / "base"), "--tasks", str(tasks_file)])
+    assert not (tmp_path / "new" / "summary.json").exists()
+
+
+def test_wrong_server_dispatch_fails_before_any_model_reply(tmp_path, monkeypatch):
+    from rlab import cli, runs
+    import contextlib
+    replies = []
+
+    class Counting(Scripted):
+        def complete(self, *a):
+            replies.append(1)
+            return super().complete(*a)
+
+    monkeypatch.setattr(cli, "model_factory", lambda *a: lambda: Counting([("empty", "submit", {})]))
+    client = Task("t0", "MountainCar-v0", "build", "test")
+    catalog = tmp_path / "catalog.jsonl"
+    catalog.write_text(json.dumps(client.__dict__) + "\n")
+    server = {"t0": Task("t0", "Acrobot-v1", "build", "test")}
+
+    @contextlib.asynccontextmanager
+    async def fake_server(args, tasks):
+        async with running(build_app(server, FakeSandbox())) as url:
+            yield url
+
+    monkeypatch.setattr(cli, "environment", fake_server)
+    with pytest.raises(runs.ConfigMismatch):
+        cli.main(["batch", "--server", "unused", "--model", "unused", "--tasks", str(catalog),
+                  "--out", str(tmp_path / "runs")])
+    assert not replies
+
+
+def test_time_budget_includes_diagnostic_and_both_queues(tmp_path, monkeypatch):
+    from rlab import runs
+    deadlines, waits = [], []
+    client, run = runs.GenericEnvClient, FakeSandbox.run
+
+    def observing_client(**kw):
+        deadlines.append(kw["message_timeout_s"])
+        return client(**kw)
+
+    def delayed(self, source, env, jobs, queue_timeout=900):
+        waits.append(queue_timeout)
+        job = run(self, source, env, jobs)
+        job.queue_seconds = 600 if len(waits) == 1 else 0
+        return job
+
+    monkeypatch.setattr(runs, "GenericEnvClient", observing_client)
+    monkeypatch.setattr(FakeSandbox, "run", delayed)
+    outcome, = batch(tmp_path, solver, [("t0", 0)])
+    assert outcome["solved"] and waits == [900, 300]
+    task = TASKS["t0"].env
+    assert deadlines[0] > 900 + 4 * (task.train_seconds + task.eval_seconds + 60)
+
+
+def test_max_turns_has_to_allow_a_reply():
+    with pytest.raises(ValueError):
+        Limits(max_turns=0)
+
+
+def test_legacy_experiment_echo_must_match_the_request(tmp_path):
+    from rlab.runs import attempt_result
+    actions = [("write", "write_file", {"content": "# GOOD"}), ("trial", "run_experiment", {"budget": 100}),
+               ("go", "submit", {})]
+    batch(tmp_path, lambda: Scripted(actions), [("t0", 0)])
+    d = tmp_path / "t0__s0" / "attempt-1"
+    trace = d / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    for e in events:
+        e.pop("sample", None)
+        e.pop("event_sha256", None)
+    trial = next(e for e in events if e.get("name") == "run_experiment")
+    trial["data"]["budget"] = 200
+    for r in trial["data"]["runs"]:
+        r["budget"] = 200
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+    (d / "result.json").unlink()
+    with pytest.raises(ValueError):
+        attempt_result(d)

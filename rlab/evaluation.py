@@ -12,6 +12,8 @@ Two observations from an unpublished calibration report (REPORT.md) shape this m
 """
 from __future__ import annotations
 
+from .sandbox import QUEUE_SECONDS
+
 import json
 import math
 from functools import lru_cache
@@ -179,7 +181,7 @@ def certify_suite(tasks: dict, log=print) -> tuple[str, dict]:
 SMALL_BUDGET_FRACTION = 0.01
 
 
-def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
+def learning_check(sandbox, task, source: str, final_runs: list, queue_timeout=QUEUE_SECONDS) -> dict:
     """Train the same program again on the same seeds with 1% of the training budget, both labelings.
 
     The reward verifies the control result and the step count verifies that interaction happened; neither shows that
@@ -197,7 +199,7 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
     small = max(1, int(final_runs[0].budget * SMALL_BUDGET_FRACTION))
     runs = [replace(r, budget=small) for r in final_runs]
     try:
-        job = sandbox.run(source, task.env.sandbox_config(), runs)
+        job = sandbox.run(source, task.env.sandbox_config(), runs, queue_timeout=queue_timeout)
     except Exception as exc:  # e.g. a Docker timeout whose cleanup also times out: the solve stays scored (Codex)
         return {"budget": small, "outcome": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:300]}
     if job.infra_error:
