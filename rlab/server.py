@@ -28,7 +28,8 @@ def code_digest() -> str:
     return digest.hexdigest()[:16]
 
 
-def identity(tasks: dict[str, Task], sandbox, max_tool_calls: int) -> dict:
+def identity(tasks: dict[str, Task], sandbox, max_tool_calls: int, salt: str | None = None,
+             source: str | None = None) -> dict:
     """What a batch records and must match to resume (review 3, I8): code, sandbox image, tasks, budget, seed suite."""
     image = getattr(sandbox, "image", None)
     image_id = None
@@ -40,17 +41,19 @@ def identity(tasks: dict[str, Task], sandbox, max_tool_calls: int) -> dict:
         except (OSError, subprocess.SubprocessError):
             image_id = None
     return {"code": code_digest(), "image": image, "image_id": image_id, "tasks": tasks_digest(tasks),
-            "max_tool_calls": max_tool_calls, "suite": suite_identity()}
+            "max_tool_calls": max_tool_calls, "suite": suite_identity(salt, source)}
 
 
 def build_app(tasks: dict[str, Task], sandbox: Sandbox, max_sessions: int = 64, max_tool_calls: int = MAX_TOOL_CALLS,
               log=print):
     """The only way to build a server, so every server certifies its seed suite first (review 4, I2). The identity
-    on /health is taken after certification, which may redraw a random salt."""
-    certify_suite(tasks, log)
-    app = create_app(lambda: RLBuilderEnvironment(tasks, sandbox, max_tool_calls), ToolCall, ToolResult,
+    on /health describes the salt certification settled on, which every episode of this server then uses."""
+    from . import tasks as task_module
+    salt, _ = certify_suite(tasks, log)
+    app = create_app(lambda: RLBuilderEnvironment(tasks, sandbox, max_tool_calls, salt=salt), ToolCall, ToolResult,
                      max_concurrent_envs=max_sessions)
-    health = json.dumps({"status": "healthy", "rlab": identity(tasks, sandbox, max_tool_calls)}).encode()
+    health = json.dumps({"status": "healthy", "rlab": identity(tasks, sandbox, max_tool_calls, salt,
+                                                                 task_module.SALT_SOURCE)}).encode()
 
     async def guarded(scope, receive, send):
         """Expose only the session WebSocket and a health check; OpenEnv's stateless HTTP step is disabled."""

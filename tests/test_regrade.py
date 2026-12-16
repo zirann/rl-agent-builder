@@ -117,3 +117,25 @@ def test_regrade_reads_only_the_attempt_each_job_adopted(tmp_path, capsys):
     assert done.value.code == 0
     assert (out["submissions"], out["changed"], out["not_rescored"]) == (1, 0, {"unfinished": 1})
     assert out["rows"][0]["attempt"].endswith("__s0/attempt-2")
+
+
+def test_a_new_rule_is_a_change_not_an_error(tmp_path, monkeypatch, capsys):
+    """Codex (second public review): the batch's old result was compared with the new verdict, so every verdict a
+    rule change flips was reported as a record that disagrees with itself."""
+    stored_attempt(tmp_path)
+    stricter_cliffwalking(monkeypatch)
+    with pytest.raises(SystemExit):
+        main(["regrade", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert (out["submissions"], out["changed"], out["errors"]) == (1, 1, 0)
+
+
+def test_a_trace_filed_under_another_job_is_refused(tmp_path):
+    """Codex (second public review): the task came from the trace's start event alone, so a trace copied into another
+    job's directory was rescored as that job."""
+    attempt = stored_attempt(tmp_path)
+    moved = tmp_path / "taxi-build__s0" / "attempt-1"
+    moved.parent.mkdir()
+    attempt.rename(moved)
+    row = rescore_batch(tmp_path, load_tasks())["rows"][0]
+    assert not row["same"] and "not the job's" in row["error"]

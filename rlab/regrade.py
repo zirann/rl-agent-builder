@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
+from pathlib import Path
 
 from .tasks import DEFAULT_SALT, PROGRAM_FAILURES, ResultMismatch, derive_seeds, evaluation_runs, verify
 
@@ -94,13 +95,18 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     start = next(e for e in events if e.get("type") == "start")
     task, recorded = tasks[start["task_id"]], submit["data"]["verdict"]
     row = {"task": task.id, "recorded_reward": recorded["reward"], "recorded_solved": recorded["solved"]}
+    job_task = Path(attempt_dir).parent.name.rpartition("__s")[0]
+    if job_task != task.id or (adopted is not None and adopted.get("task_id", task.id) != task.id):
+        return {**row, "error": f"the trace's task {task.id} is not the job's ({job_task})", "same": False}
     try:  # the seeds do not matter here: names, labelings, budget and the number of hidden episodes do
         verdict = verify(task.env, submit["data"]["runs"], evaluation_runs(task, "final"))
     except ResultMismatch as exc:
         return {**row, "error": f"stored results do not match the task: {exc}", "same": False}
     same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]
-    if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - verdict["reward"]) >= 1e-9
-                                or bool(adopted.get("solved")) != verdict["solved"]):
+    # The batch's result must equal the submit event it came from; only the submit event is compared with the new
+    # verdict, so a rule change shows as a change, not as an error (Codex, second public review).
+    if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - recorded["reward"]) >= 1e-9
+                                or bool(adopted.get("solved")) != bool(recorded["solved"])):
         row["error"], same = "the batch's result differs from the submit event", False
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
 

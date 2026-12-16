@@ -2,7 +2,8 @@
 
 Each run picks a fixed direction convention at random and balances the pole with a fixed law. In each of the two runs
 the guess is right with probability 1/2, so both runs pass, and the reward is full, about 1 time in 4. The learning
-check sees the same full score at 1% of the budget whenever it happens ("independent").
+check retrains it, and the retrained runs guess again: it reads "independent" only when the new guesses are right too
+(1 of its 3 solves in calibration), so this program shows a limit of the check.
 """
 import secrets
 

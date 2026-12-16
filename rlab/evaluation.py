@@ -150,24 +150,27 @@ class SuiteRefused(RuntimeError):
     redrawn (public or chosen)."""
 
 
-def certify_suite(tasks: dict, log=print) -> dict:
+def certify_suite(tasks: dict, log=print) -> tuple[str, dict]:
     """The one certification entry point: every server built with rlab.server.build_app goes through it (review 4,
     I2). A random suite that fails is redrawn whole, at most three times; a public or chosen salt that fails is
-    refused with the failing lists named. Each episode's own lists are checked again at reset."""
+    refused with the failing lists named. Each episode's own lists are checked again at reset. Returns the salt it
+    certified and the report; the caller's server uses that salt for every episode, and the process salt is never
+    replaced (Codex, second public review: a redraw for a second server changed the first server's seeds)."""
     from . import tasks as task_module
+    salt = task_module.PROCESS_SALT
     for redraw in range(4):
-        report = certify(tasks)
+        report = certify(tasks, salt)
         if report["ok"]:
             log(f"evaluation suite certified: {len(report['checked'])} episode lists reach the threshold under the "
                 f"optimal policy" + (f"; not checkable (no model): {', '.join(report['not_checkable'])}"
                                      if report["not_checkable"] else "") + (f"; random salt redrawn {redraw}x" if redraw else ""))
-            return report
+            return salt, report
         if task_module.SALT_SOURCE != "random" or redraw == 3:
             break
-        task_module.redraw_random_salt()
+        salt = task_module.random_salt()
     failed = "; ".join(f"{f['task']} {f['list']} episodes: optimal mean {f['optimal_mean']} < {f['threshold']}"
                        for f in report["failures"])
-    raise SuiteRefused(f"evaluation suite refused, no policy can be expected to pass it: {failed}. "
+    raise SuiteRefused(f"evaluation suite refused, the reference optimal policy misses the threshold: {failed}. "
                        "Choose another RLAB_SEED_SALT.")
 
 

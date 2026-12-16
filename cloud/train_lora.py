@@ -136,6 +136,8 @@ def main():
     args = ap.parse_args()
     if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
         ap.error("--steps must be a positive integer")
+    if not math.isfinite(args.recovery_weight) or args.recovery_weight < 0:  # a negative weight reverses the gradient
+        ap.error("--recovery-weight must be a finite number >= 0")
     import shutil
 
     import torch  # imported here so the data path above can be checked without torch (cloud/check_render.py)

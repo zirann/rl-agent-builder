@@ -236,12 +236,12 @@ def test_a_refused_random_suite_is_redrawn_and_a_chosen_one_stops_the_run(monkey
     verdicts = iter([{"ok": False, "failures": [{"task": "t", "list": "development", "optimal_mean": 6.9,
                                                  "threshold": 7.0}]},
                      {"ok": True, "checked": [1], "failures": [], "not_checkable": []}])
-    monkeypatch.setattr(evaluation, "certify", lambda tasks: next(verdicts))
+    monkeypatch.setattr(evaluation, "certify", lambda tasks, salt=None: next(verdicts))
     monkeypatch.setattr(task_module, "PROCESS_SALT", "random-old")
     monkeypatch.setattr(task_module, "SALT_SOURCE", "random")
-    certify_suite({}, log=lambda *_: None)
-    assert task_module.PROCESS_SALT.startswith("random-") and task_module.PROCESS_SALT != "random-old"
-    monkeypatch.setattr(evaluation, "certify", lambda tasks: {"ok": False, "failures": [
+    salt, _ = certify_suite({}, log=lambda *_: None)
+    assert salt.startswith("random-") and salt != "random-old" and task_module.PROCESS_SALT == "random-old"
+    monkeypatch.setattr(evaluation, "certify", lambda tasks, salt=None: {"ok": False, "failures": [
         {"task": "t", "list": "hidden", "optimal_mean": 6.9, "threshold": 7.0}]})
     # review 4, I2: a chosen salt that happens to start with "random-" used to be taken for a drawn one and replaced
     for chosen in ("a-chosen-salt", "random-" + format(6069, "032x")):
@@ -250,6 +250,42 @@ def test_a_refused_random_suite_is_redrawn_and_a_chosen_one_stops_the_run(monkey
         with pytest.raises(SuiteRefused, match="evaluation suite refused"):
             certify_suite({}, log=lambda *_: None)
         assert task_module.PROCESS_SALT == chosen
+
+
+def test_two_servers_in_one_process_keep_their_own_salts(monkeypatch):
+    """Codex (second public review): a random suite redrawn while a second server was built replaced the process salt,
+    so the first server evaluated with the new salt while its /health still described the old one."""
+    import asyncio
+    import json
+
+    import rlab.evaluation as evaluation
+    import rlab.server as server
+    import rlab.tasks as task_module
+    from rlab.environment import fingerprint
+    from rlab.tasks import suite_identity
+    monkeypatch.setattr(task_module, "PROCESS_SALT", "random-" + "0" * 32)
+    monkeypatch.setattr(task_module, "SALT_SOURCE", "random")
+    verdicts = iter([True, False, True])  # the first server certifies at once, the second redraws once
+    monkeypatch.setattr(evaluation, "certify", lambda tasks, salt=None: {"ok": next(verdicts), "checked": [1],
+                                                                          "failures": [], "not_checkable": []})
+    factories = []
+    monkeypatch.setattr(server, "create_app", lambda factory, *a, **k: factories.append(factory) or (lambda *x: None))
+
+    def health(app):
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+        asyncio.run(app({"type": "http", "path": "/health"}, None, send))
+        return json.loads(sent[-1]["body"])["rlab"]["suite"]
+    tasks = {"cartpole-build": load_tasks()["cartpole-build"]}
+    first_salt = task_module.PROCESS_SALT
+    first = server.build_app(tasks, sandbox=None, log=lambda *_: None)
+    first_env = factories[0]()
+    second = server.build_app(tasks, sandbox=None, log=lambda *_: None)
+    hidden = fingerprint(evaluation_runs(tasks["cartpole-build"], "final", salt=first_salt)[0].eval_seeds)
+    assert first_env.reset(task_id="cartpole-build").data["lists"]["hidden"] == hidden
+    assert health(first) == suite_identity(first_salt, "random") != health(second)
 
 
 def test_every_server_certifies_its_suite_when_it_is_built(monkeypatch):

@@ -154,9 +154,11 @@ def paired(job, verdict) -> list[tuple[dict, dict]]:
 class RLBuilderEnvironment(Environment):
     SUPPORTS_CONCURRENT_SESSIONS = True
 
-    def __init__(self, tasks: dict[str, Task], sandbox: Sandbox, max_tool_calls: int = MAX_TOOL_CALLS):
+    def __init__(self, tasks: dict[str, Task], sandbox: Sandbox, max_tool_calls: int = MAX_TOOL_CALLS,
+                 salt: str | None = None):
         super().__init__()
         self.tasks, self.sandbox, self.max_tool_calls = tasks, sandbox, max_tool_calls
+        self.salt = salt  # the salt its server certified; None: the process salt (rlab.tasks.PROCESS_SALT)
         self._lock = threading.Lock()
         self.task: Task | None = None
         self.episode_id, self.source, self.version, self.used, self.trials, self.done = "", "", 0, 0, 0, True
@@ -168,7 +170,7 @@ class RLBuilderEnvironment(Environment):
         if task_id not in self.tasks:
             raise ValueError(f"unknown task_id {task_id!r}")
         episode_seed = None if seed is None else int(seed)  # varies the hidden episodes per episode (RL)
-        refused = [r for r in list_checks(self.tasks[task_id], episode=episode_seed) if not r["reachable"]]
+        refused = [r for r in list_checks(self.tasks[task_id], self.salt, episode_seed) if not r["reachable"]]
         if refused:  # every episode's lists, not only the default suite the CLI certifies (review of candidate 5)
             lists = "; ".join(f"{r['list']} episodes: optimal mean {r['optimal_mean']} < {r['threshold']}"
                               for r in refused)
@@ -183,7 +185,7 @@ class RLBuilderEnvironment(Environment):
             self.source, self.version, self.used, self.trials, self.done = self.task.starter or "", 0, 0, 0, False
             if self.source:
                 self.version = 1
-            lists = {name: fingerprint(evaluation_runs(self.task, purpose, episode=episode_seed)[0].eval_seeds)
+            lists = {name: fingerprint(evaluation_runs(self.task, purpose, salt=self.salt, episode=episode_seed)[0].eval_seeds)
                      for name, purpose in (("development", "trial-1"), ("hidden", "final"))}
             return ToolResult(text=prompt(self.task, self.max_tool_calls), tool="reset", status="ready",
                               remaining_tool_calls=self.max_tool_calls,
@@ -267,7 +269,7 @@ class RLBuilderEnvironment(Environment):
     def _evaluate(self, purpose: str, budget: int | None):
         """Returns (job, verdict, error). error is set, and verdict None, when the sandbox could not produce a
         complete trusted result for the dispatched runs: an infrastructure failure, never the program's."""
-        runs = evaluation_runs(self.task, purpose, budget, episode=self.episode_seed)
+        runs = evaluation_runs(self.task, purpose, budget, salt=self.salt, episode=self.episode_seed)
         job = self.sandbox.run(self.source, self.task.env.sandbox_config(), runs)
         if job.infra_error:
             return job, None, job.infra_error
@@ -322,7 +324,7 @@ class RLBuilderEnvironment(Environment):
                      + (" (a close call: within the ± range of the threshold)" if verdict.get("close_call") else ""))
         # Beside the verdict, never inside it: does the solve depend on training? (rlab.evaluation.learning_check)
         learning = (learning_check(self.sandbox, self.task, self.source,
-                                   evaluation_runs(self.task, "final", episode=self.episode_seed))
+                                   evaluation_runs(self.task, "final", salt=self.salt, episode=self.episode_seed))
                     if verdict["solved"] else None)
         return self._result("submit", "ok", "\n".join(lines), done=True, reward=verdict["reward"],
                             data={"end_reason": "submitted", "version": self.version, "verdict": verdict,

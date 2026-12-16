@@ -52,23 +52,21 @@ def _process_salt() -> tuple[str, str]:
 PROCESS_SALT, SALT_SOURCE = _process_salt()
 
 
-def redraw_random_salt() -> str:
-    """Draw a new random salt for this process. Only for random suites, only before any episode starts: used when
-    a suite is refused as a whole by rlab.evaluation.certify (seeds are never filtered one by one)."""
-    global PROCESS_SALT
-    if SALT_SOURCE != "random":
-        raise RuntimeError("only a random salt can be redrawn; choose another RLAB_SEED_SALT")
-    PROCESS_SALT = "random-" + secrets.token_hex(16)
-    return PROCESS_SALT
+def random_salt() -> str:
+    """A new random salt for a server whose drawn suite failed certification (rlab.evaluation.certify_suite). It is
+    not written back to the process: each server keeps the salt it certified, so a second server built in the same
+    process cannot change the seeds of the first (Codex, second public review)."""
+    return "random-" + secrets.token_hex(16)
 
 
-def suite_identity(salt: str | None = None) -> dict:
+def suite_identity(salt: str | None = None, source: str | None = None) -> dict:
     """Non-secret identity of a seed suite: whether it is public, private or random, and a fingerprint that tells
     two suites apart. The fingerprint does not reveal a random salt of 32 or more characters; a guessable one could be
     found by hashing candidates, which is why RLAB_SEED_SALT must be long and random."""
     salt = salt if salt is not None else PROCESS_SALT
-    mode = ({"chosen": "private"}.get(SALT_SOURCE, SALT_SOURCE) if salt == PROCESS_SALT
-            else "public" if salt == DEFAULT_SALT else "private")
+    if source is None:
+        source = SALT_SOURCE if salt == PROCESS_SALT else "public" if salt == DEFAULT_SALT else "chosen"
+    mode = {"chosen": "private"}.get(source, source)
     return {"mode": mode, "fingerprint": hashlib.sha256(f"rlab-suite|{salt}".encode()).hexdigest()[:16]}
 
 
