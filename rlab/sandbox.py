@@ -69,6 +69,8 @@ class JobResult:
 
 class Sandbox:
     def __init__(self, cpus=(0, 1, 2, 3), image=IMAGE, memory_mb=384, pids=64, docker="docker"):
+        if not cpus:
+            raise ValueError("the sandbox needs at least one CPU slot")
         self.image, self.memory_mb, self.pids, self.docker = image, memory_mb, pids, docker
         self._free: queue.Queue[int] = queue.Queue()
         for cpu in cpus:

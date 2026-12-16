@@ -1015,3 +1015,152 @@ def test_legacy_experiment_echo_must_match_the_request(tmp_path):
     (d / "result.json").unlink()
     with pytest.raises(ValueError):
         attempt_result(d)
+
+def historical_trace(root, change):
+    """Recreate the old format: the prompt alone described the task and the final budget."""
+    path = root / "t0__s0" / "attempt-1"
+    trace = path / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    for event in events:
+        for field in ("sample", "event_sha256", "dispatch", "server_id"):
+            event.pop(field, None)
+    change(events)
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+    (path / "result.json").write_text(json.dumps(events[-1]))
+    return path
+
+
+@pytest.mark.parametrize("field", ["budget", "eval_episodes", "solved", "floor"])
+@pytest.mark.parametrize("changed", ["base", "new"])
+def test_legacy_summary_checks_requirements_on_either_side(tmp_path, monkeypatch, field, changed):
+    from dataclasses import replace
+    from rlab.cli import main
+    from rlab.envs import ENVS
+    task = TASKS["t0"]
+    catalog = tmp_path / "tasks.jsonl"
+    catalog.write_text(json.dumps(task.__dict__) + "\n")
+    for side in ("base", "new"):
+        with monkeypatch.context() as m:
+            if side == changed:
+                m.setitem(ENVS, task.env_id, replace(task.env, **{field: getattr(task.env, field) + 1}))
+            batch(tmp_path / side, solver, [("t0", 0)])
+            historical_trace(tmp_path / side, lambda _: None)
+            assert collect(tmp_path / side, tasks=TASKS)[0]["solved"]
+    with pytest.raises(ValueError):
+        main(["summarize", str(tmp_path / "new"), "--compare", str(tmp_path / "base"), "--tasks", str(catalog)])
+
+
+@pytest.mark.parametrize("field", ["budget", "relabel", "returns", "short", "unregistered_length"])
+def test_old_experiment_runs_are_checked_individually(tmp_path, field, monkeypatch):
+    from dataclasses import replace
+    from rlab.envs import ENVS
+    task = TASKS["t0"]
+    monkeypatch.setitem(ENVS, task.env_id, replace(task.env, eval_episodes=20))
+    from rlab.regrade import rescore_batch
+
+    def edit(events):
+        data = next(e for e in events if e.get("name") == "run_experiment")["data"]
+        run = data["runs"][0]
+        if field == "budget":
+            run["budget"] += 1
+        elif field == "relabel":
+            run["relabel"] = True
+        elif field == "returns":
+            run["eval"]["returns"][0] -= 1
+        else:  # old development sets could have only ten episodes
+            count = 10 if field == "short" else 11
+            for run in data["runs"]:
+                run["eval"] = {"returns": [-13.0] * count, "episodes": count}
+
+    steps = [("w", "write_file", {"content": "# GOOD"}), ("trial", "run_experiment", {"budget": 100}),
+             ("go", "submit", {})]
+    batch(tmp_path, lambda: Scripted(steps), [("t0", 0)])
+    historical_trace(tmp_path, edit)
+    row, = rescore_batch(tmp_path, TASKS)["rows"]
+    if field == "short":
+        assert row["same"] and collect(tmp_path, tasks=TASKS)[0]["solved"]
+    else:
+        assert "error" in row
+        with pytest.raises(ValueError):
+            collect(tmp_path, tasks=TASKS)
+
+
+@pytest.mark.parametrize("field", ["floor", "solved"])
+def test_live_server_scoring_must_match_before_model_use(tmp_path, monkeypatch, field):
+    from dataclasses import replace
+    from rlab.envs import ENVS
+    from rlab.runs import ConfigMismatch
+
+    task = TASKS["t0"]
+    expected = {"dispatch": {task.id: task.dispatch()}}
+    monkeypatch.setitem(ENVS, task.env_id, replace(task.env, **{field: getattr(task.env, field) + 1}))
+    with pytest.raises(ConfigMismatch):
+        batch(tmp_path, solver, [("t0", 0)], identity=expected)
+    assert not (tmp_path / "t0__s0").exists()
+
+
+@pytest.mark.parametrize("field", ["task_id", "dispatch", "server_id", "remaining_tool_calls"])
+def test_session_reset_after_health_is_checked_before_first_reply(tmp_path, monkeypatch, field):
+    from rlab.environment import RLBuilderEnvironment
+
+    original = RLBuilderEnvironment.reset
+    calls = []
+
+    def swapped(self, *args, **kw):
+        obs = original(self, *args, **kw)
+        if field == "remaining_tool_calls":
+            obs.remaining_tool_calls += 1
+        else:
+            obs.data[field] = TASKS["t1"].dispatch() if field == "dispatch" else "another"
+        return obs
+
+    class Counting(Scripted):
+        def complete(self, *args):
+            calls.append(1)
+            return super().complete(*args)
+
+    monkeypatch.setattr(RLBuilderEnvironment, "reset", swapped)
+    expected = {"dispatch": {"t0": TASKS["t0"].dispatch()}}
+    result, = batch(tmp_path, lambda: Counting([("go", "submit", {})]), [("t0", 0)], identity=expected)
+    assert not calls and not result["scored"]
+    row, = collect(tmp_path, tasks=TASKS)
+    assert row["attempts"] == 1 and row["status"] == "harness_error"
+
+
+def test_paired_summary_reports_the_baseline_exclusion(tmp_path, capsys):
+    from rlab.cli import main
+    for root in ("base", "new"):
+        batch(tmp_path / root, solver, [("t0", 0)])
+    first = tmp_path / "base" / "t0__s0" / "attempt-1"
+    first.rename(first.with_name("attempt-2"))
+    first.mkdir()
+    (first / "trace.jsonl").write_text("{")
+    catalog = tmp_path / "tasks.jsonl"
+    catalog.write_text(json.dumps(TASKS["t0"].__dict__) + "\n")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exit_status:
+        main(["summarize", str(tmp_path / "new"), "--compare", str(tmp_path / "base"), "--tasks", str(catalog)])
+    assert exit_status.value.code == 0
+    paired = json.loads((tmp_path / "new" / "summary.json").read_text())["paired_vs"]
+    assert paired["unreadable_prior_attempts"] == ["t0__s0/attempt-1"]
+    for text in (capsys.readouterr().out, (tmp_path / "new" / "summary.md").read_text()):
+        assert "t0__s0/attempt-1" in text and str(tmp_path / "base") in text
+
+
+@pytest.mark.parametrize("option", ["--max-tool-calls", "--slots", "--sessions"])
+def test_server_rejects_nonpositive_limits_before_startup(option, monkeypatch):
+    from rlab import cli
+    monkeypatch.setattr(cli, "cmd_serve", lambda args: None)
+    for value in ("0", "-1"):
+        with pytest.raises(SystemExit) as result:
+            cli.main(["serve", option, value])
+        assert result.value.code == 2
+
+
+def test_empty_resource_budgets_fail_at_construction():
+    from rlab.sandbox import Sandbox
+    from rlab.environment import RLBuilderEnvironment
+    with pytest.raises(ValueError):
+        Sandbox(cpus=())
+    with pytest.raises(ValueError):
+        RLBuilderEnvironment(TASKS, FakeSandbox(), max_tool_calls=0)

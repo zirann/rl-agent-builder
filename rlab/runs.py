@@ -19,6 +19,7 @@ from pathlib import Path
 
 from openenv.core.generic_client import GenericEnvClient
 
+from .environment import score_formula
 from .harness import Limits, parse_arguments, run_episode, tool_outcome
 from .report import load, narrative, render
 from .sandbox import response_timeout
@@ -65,7 +66,8 @@ def _check_chain(events, config):
 
 
 async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = Limits(),
-                     write_narrative: bool = False, sample: int | None = None, chain_seed: str = "") -> dict:
+                     write_narrative: bool = False, sample: int | None = None, chain_seed: str = "",
+                     server=None) -> dict:
     """Run one episode into `out`. Returns its summary, persisted as result.json, or raises StorageError.
 
     result.json is written right after the episode ends and before anything derived from the trace, so a failure
@@ -103,7 +105,7 @@ async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = 
         try:
             try:
                 async with GenericEnvClient(base_url=url, message_timeout_s=response_timeout(), connect_timeout_s=30) as client:
-                    summary = await run_episode(client, model, task_id, record, limits)
+                    summary = await run_episode(client, model, task_id, record, limits, server=server)
             except StorageError:
                 raise
             except Exception as exc:  # connecting or closing the session failed: our side, never the model's
@@ -151,7 +153,7 @@ def _same(a, b) -> bool:
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
-def _dispatch(start, config, task_id, task):
+def _dispatch(start, config, task_id, task, regrade):
     """Compare an episode's configuration with its batch, including the frozen script digest."""
     if start.get("started") is False:  # client creation failed before reset
         return None
@@ -165,6 +167,8 @@ def _dispatch(start, config, task_id, task):
                 raise ValueError(f"episode {field} differs from batch")
         if not _same(config["limits"], start["limits"]):
             raise ValueError("episode limits differ from batch")
+        if "server_id" in config["server"] and start.get("server_id") != config["server"]["server_id"]:
+            raise ValueError("episode server differs from batch")
         if "dispatch" in config["server"] and not _same(config["server"]["dispatch"][task_id], start["dispatch"]):
             raise ValueError("task dispatch differs from batch")
     if "dispatch" in start:
@@ -172,8 +176,12 @@ def _dispatch(start, config, task_id, task):
         if (not isinstance(spec, dict) or type(spec["budget"]) is not int or type(spec["episodes"]) is not int
                 or min(spec["budget"], spec["episodes"]) < 1 or "starter" not in spec):
             raise ValueError("invalid task dispatch")
-        if task and not _same(spec, task.dispatch()):
-            raise ValueError("environment or stored task dispatch differs from selected task")
+        if task:
+            expected = task.dispatch()
+            if regrade:  # the only operation that may deliberately change the scoring rule
+                expected["scoring"] = spec["scoring"]
+            if not _same(spec, expected):
+                raise ValueError("environment or stored task dispatch differs from selected task")
         return spec
     # Before structured dispatches, these two quantities were recorded in the harness prompt.
     if "prompt" in start:
@@ -181,13 +189,17 @@ def _dispatch(start, config, task_id, task):
         count = re.search(r"policy plays (\d+) unseen", start["prompt"])
         if task and start["prompt"].splitlines()[0] != f"# Task: {task.kind} a reinforcement learning agent for {task.env.id}":
             raise ValueError("historical environment or task kind differs from selected task")
-        if budget and count:
-            return {"budget": int(budget[1]), "episodes": int(count[1])}
-        raise ValueError("cannot determine historical dispatch")
+        if not budget or not count:
+            raise ValueError("cannot determine historical dispatch")
+        spec = {"budget": int(budget[1]), "episodes": int(count[1])}
+        if task and (spec["budget"] != task.env.budget or spec["episodes"] != task.env.eval_episodes
+                     or (not regrade and score_formula(task.env) not in start["prompt"])):
+            raise ValueError("historical budget, episode count or scoring rule differs from selected task")
+        return spec
     raise ValueError("no task dispatch")
 
 
-def _check_events(events, task_id, sample, config, task):
+def _check_events(events, task_id, sample, config, task, regrade):
     """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
     previous, spec = None, None
     turn, calls, done, failures = 0, [], None, 0
@@ -216,7 +228,7 @@ def _check_events(events, task_id, sample, config, task):
         if kind == "start":
             if "task_id" not in event:
                 raise ValueError("missing task identifier")
-            spec = _dispatch(event, config, task_id, task)
+            spec = _dispatch(event, config, task_id, task, regrade)
         elif kind == "model":
             turn += 1
             if (calls or done or not spec or type(event["turn"]) is not int or event["turn"] != turn
@@ -297,8 +309,11 @@ def _check_tool(event, failures, spec):
             if type(requested) is not int or data["budget"] != requested:
                 raise ValueError("experiment budget differs from the requested budget")
             # Historical development lists could differ in length from the hidden list.
-            if "environment" in spec:
-                _check_runs(data["runs"], data["verdict"]["runs"], {**spec, "budget": data["budget"]})
+            trial = {**spec, "budget": requested}
+            if "environment" not in spec and any(
+                    r["status"] == "ok" and r["eval"]["episodes"] == 10 for r in data["runs"]):
+                trial["episodes"] = 10  # the earlier fixed development list before it matched final evaluation
+            _check_runs(data["runs"], data["verdict"]["runs"], trial)
         elif name != "submit":
             raise ValueError("unknown successful tool")
     return tool_outcome(event["done"], data, failures)
@@ -315,7 +330,7 @@ def _check_runs(runs, recorded, spec):
             raise ValueError("incorrect action labeling")
         observed = run_facts(result)
         if result["budget"] != spec["budget"] or (observed["status"] == "ok"
-                                                and result["eval"]["episodes"] != spec["episodes"]):
+                                                 and result["eval"]["episodes"] != spec["episodes"]):
             raise ValueError("stored runs do not match the task dispatch")
         if saved.get("interval") is None:
             observed.pop("interval")
@@ -422,7 +437,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dic
     return data
 
 
-def read_attempt(attempt: Path, tasks=None, *, events=None) -> tuple[dict | None, dict | None]:
+def read_attempt(attempt: Path, tasks=None, *, events=None, regrade=False) -> tuple[dict | None, dict | None]:
     """Read one frozen batch attempt once. Only a readable prefix without an end or result is unfinished."""
     try:
         events = load(attempt) if events is None else events
@@ -439,7 +454,7 @@ def read_attempt(attempt: Path, tasks=None, *, events=None) -> tuple[dict | None
         if ends and (len(ends) != 1 or ends[0] is not events[-1]):
             raise ValueError("expected one final end event")
         task = tasks[task_id] if tasks is not None else None
-        spec = _check_events(events, task_id, sample, config, task)
+        spec = _check_events(events, task_id, sample, config, task, regrade)
         if not ends:
             if raw is not None:
                 raise ValueError("result.json without an end event")
@@ -639,7 +654,9 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
                 else:
                     try:
                         result = await run_to_dir(url, model, task_id, attempt, limits, sample=sample,
-                                                  chain_seed=chain_seed)
+                                                  chain_seed=chain_seed, server=config["server"] if config else None)
+                        if result.get("end_reason") == "server_mismatch":
+                            return result
                     except StorageError:
                         raise
                     except Exception as exc:  # unexpected: keep an outcome that reached disk, never redraw it

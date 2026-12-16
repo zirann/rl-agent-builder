@@ -87,7 +87,7 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     """Rescore a completed batch submission. Validate both outcome copies even when called directly."""
     from .runs import read_attempt
     try:
-        end, data = read_attempt(Path(attempt_dir), tasks)
+        end, data = read_attempt(Path(attempt_dir), tasks, regrade=True)
     except ValueError as exc:
         return {"same": False, "error": f"stored results do not match the task or record: {exc}"}
     if adopted is not None and end != adopted:
@@ -113,7 +113,7 @@ def rescore_batch(batch_dir, tasks) -> dict:
                 skipped["unfinished"] += 1
                 continue
             _, attempt = found[-1]
-            result, data = read_attempt(attempt, tasks)
+            result, data = read_attempt(attempt, tasks, regrade=True)
             if result is None:
                 skipped["unfinished"] += 1
                 continue

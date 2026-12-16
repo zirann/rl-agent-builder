@@ -123,10 +123,10 @@ def cmd_run(args):
 
     async def go():
         async with environment(args, tasks) as url:
-            if args.server:
-                check_dispatch(await asyncio.to_thread(server_identity, url), {args.task: tasks[args.task].dispatch()})
+            server = await asyncio.to_thread(server_identity, url)
+            check_dispatch(server, {args.task: tasks[args.task].dispatch()})
             return await run_to_dir(url, model, args.task, out, limits,
-                                    write_narrative=not args.no_narrative)
+                                    write_narrative=not args.no_narrative, server=server)
     summary = asyncio.run(go())
     print((out / "report.md").read_text())
     print(f"run directory: {out}")
@@ -223,6 +223,9 @@ def cmd_summarize(args):
         text += (f"\nPaired with {args.compare}: {p['pairs']} pairs over {p['tasks']} tasks; solved only in base "
                  f"{p['solved_base_only']}, only here {p['solved_new_only']}, both {p['solved_both']}, neither "
                  f"{p['solved_neither']}.")
+        if p.get("unreadable_prior_attempts"):
+            text += f"\nUnreadable earlier attempts in baseline {args.compare}:\n"
+            text += "".join(f"- {path}\n" for path in p["unreadable_prior_attempts"])
         if "reward_diff" in p:
             d = p["reward_diff"]
             text += f" Mean reward difference (here - base) {d['mean']:+.3f} [{d['low']:+.3f}, {d['high']:+.3f}].\n"
@@ -246,18 +249,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="rlab", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    def positive(value):
+        count = int(value)
+        if count < 1:
+            raise argparse.ArgumentTypeError("expected a positive integer")
+        return count
+
     def common(p, server=True):
         p.add_argument("--tasks", default=str(DEFAULT_TASKS), help="task dataset (JSON lines)")
         if server:
             p.add_argument("--server", help="URL of a running `rlab serve`; default: start one in-process")
-            p.add_argument("--slots", type=int, default=4, help="sandbox CPU slots for an in-process server")
-            p.add_argument("--max-tool-calls", type=int, default=20)
+            p.add_argument("--slots", type=positive, default=4, help="sandbox CPU slots for an in-process server")
+            p.add_argument("--max-tool-calls", type=positive, default=20)
 
     def modelopts(p):
         p.add_argument("--model", required=True, help="deepseek | openai:MODEL@URL | scripted:FILE.json")
         p.add_argument("--temperature", type=float)
         p.add_argument("--max-tokens", type=int)
-        p.add_argument("--max-turns", type=int, default=30)
+        p.add_argument("--max-turns", type=positive, default=30)
         p.add_argument("--out", default="runs")
 
     p = sub.add_parser("tasks", help="list tasks")
@@ -269,7 +278,7 @@ def main(argv=None):
     common(p)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--sessions", type=int, default=64)
+    p.add_argument("--sessions", type=positive, default=64)
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("run", help="run one episode and write its report")
@@ -298,7 +307,7 @@ def main(argv=None):
     p.add_argument("file")
     p.add_argument("--task", required=True)
     p.add_argument("--purpose", default="final", help="final (hidden episodes) or trial-N")
-    p.add_argument("--slots", type=int, default=1)
+    p.add_argument("--slots", type=positive, default=1)
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("summarize", help="batch statistics with confidence intervals (writes summary.md/json)")

@@ -93,6 +93,7 @@ class Task:
     def dispatch(self) -> dict:
         """Fixed evaluation requirements. Scoring thresholds may change during a regrade."""
         return {"budget": self.env.budget, "episodes": self.env.eval_episodes,
+                "scoring": {"solved": self.env.solved, "floor": self.env.floor},
                 "environment": self.env.sandbox_config(), "task": tasks_digest({self.id: self}),
                 "train_seconds": self.env.train_seconds, "eval_seconds": self.env.eval_seconds,
                 "starter": hashlib.sha256(self.starter.encode()).hexdigest() if self.starter else None}

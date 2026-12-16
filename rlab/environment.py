@@ -60,6 +60,10 @@ def num(x: float) -> str:
     return f"({x})" if x < 0 else f"{x}"
 
 
+def score_formula(spec) -> str:
+    return f"Run score = (mean return - {num(spec.floor)}) / ({spec.solved} - {num(spec.floor)})"
+
+
 def prompt(task: Task, max_tool_calls: int) -> str:
     spec = task.env
     parts = [
@@ -79,8 +83,7 @@ def prompt(task: Task, max_tool_calls: int) -> str:
         "", "## How you are scored",
         "After you submit, agent.py is trained from scratch twice with one fresh training seed: once with the standard "
         "action labels and once with the actions relabeled in a hidden way (the same relabeling during that run's training and "
-        f"evaluation). Each trained policy plays {spec.eval_episodes} unseen episodes. Run score = (mean return - "
-        f"{num(spec.floor)}) / ({spec.solved} - {num(spec.floor)}), clipped to [0, 1]. Your score is the lower of the "
+        f"evaluation). Each trained policy plays {spec.eval_episodes} unseen episodes. {score_formula(spec)}, clipped to [0, 1]. Your score is the lower of the "
         "two runs. "
         f"The task is solved when both runs reach a mean return of at least {spec.solved}.",
         "", "## Tools",
@@ -155,8 +158,11 @@ class RLBuilderEnvironment(Environment):
     SUPPORTS_CONCURRENT_SESSIONS = True
 
     def __init__(self, tasks: dict[str, Task], sandbox: Sandbox, max_tool_calls: int = MAX_TOOL_CALLS,
-                 salt: str | None = None):
+                 salt: str | None = None, server_id: str | None = None):
         super().__init__()
+        if type(max_tool_calls) is not int or max_tool_calls < 1:
+            raise ValueError("max_tool_calls must be positive")
+        self.server_id = server_id
         self.tasks, self.sandbox, self.max_tool_calls = tasks, sandbox, max_tool_calls
         self.salt = salt  # the salt its server certified; None: the process salt (rlab.tasks.PROCESS_SALT)
         self._lock = threading.Lock()
@@ -191,7 +197,7 @@ class RLBuilderEnvironment(Environment):
                               remaining_tool_calls=self.max_tool_calls,
                               data={"task_id": self.task.id, "env_id": self.task.env_id, "kind": self.task.kind,
                                     "split": self.task.split, "tools": TOOLS, "episode_id": self.episode_id,
-                                    "dispatch": self.task.dispatch(),
+                                    "dispatch": self.task.dispatch(), "server_id": self.server_id,
                                     "seed_given": episode_seed is not None, "lists": lists})
 
     @property

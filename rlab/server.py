@@ -50,11 +50,16 @@ def build_app(tasks: dict[str, Task], sandbox: Sandbox, max_sessions: int = 64, 
     """The only way to build a server, so every server certifies its seed suite first (review 4, I2). The identity
     on /health describes the salt certification settled on, which every episode of this server then uses."""
     from . import tasks as task_module
+    if any(type(n) is not int or n <= 0 for n in (max_sessions, max_tool_calls)):
+        raise ValueError("session and tool budgets must be positive integers")
     salt, _ = certify_suite(tasks, log)
-    app = create_app(lambda: RLBuilderEnvironment(tasks, sandbox, max_tool_calls, salt=salt), ToolCall, ToolResult,
-                     max_concurrent_envs=max_sessions)
-    health = json.dumps({"status": "healthy", "rlab": identity(tasks, sandbox, max_tool_calls, salt,
-                                                                 task_module.SALT_SOURCE)}).encode()
+    info = identity(tasks, sandbox, max_tool_calls, salt, task_module.SALT_SOURCE)
+    # Bind each WebSocket reset to the certified configuration, even across a server restart.
+    server_id = hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+    info["server_id"] = server_id
+    app = create_app(lambda: RLBuilderEnvironment(tasks, sandbox, max_tool_calls, salt=salt, server_id=server_id),
+                     ToolCall, ToolResult, max_concurrent_envs=max_sessions)
+    health = json.dumps({"status": "healthy", "rlab": info}).encode()
 
     async def guarded(scope, receive, send):
         """Expose only the session WebSocket and a health check; OpenEnv's stateless HTTP step is disabled."""

@@ -95,6 +95,11 @@ def bootstrap(values_by_task: dict[str, list[float]], seed: int = 0) -> tuple[fl
     return point, stats[int(0.025 * RESAMPLES)], stats[int(0.975 * RESAMPLES) - 1]
 
 
+def unreadable_attempts(rows):
+    return [f"{r['task_id']}__s{r['sample']}/attempt-{i}"
+            for r in rows for i in r.get("unreadable_prior_attempts", [])]
+
+
 def summarize(rows: list[dict]) -> dict:
     scored = [r for r in rows if r.get("scored")]
     by_task_reward, by_task_solved = defaultdict(list), defaultdict(list)
@@ -106,8 +111,7 @@ def summarize(rows: list[dict]) -> dict:
            # an unscored final attempt was not retried (review 1, item 14)
            "retried_unscored_attempts": sum(len(r["unscored_attempts"]) - (r["status"] in r["unscored_attempts"]
                                                                           and not r.get("scored")) for r in rows)}
-    excluded = [f"{r['task_id']}__s{r['sample']}/attempt-{i}"
-                for r in rows for i in r.get("unreadable_prior_attempts", [])]
+    excluded = unreadable_attempts(rows)
     if excluded:
         out["unreadable_prior_attempts"] = excluded
     if scored:
@@ -170,6 +174,8 @@ def compare(base: list[dict], new: list[dict], seed: int = 0) -> dict:
     out = {"pairs": len(keys), "tasks": len(diff_by_task), "excluded": excluded,
            "solved_base_only": flips[(True, False)], "solved_new_only": flips[(False, True)],
            "solved_both": flips[(True, True)], "solved_neither": flips[(False, False)]}
+    if unreadable := unreadable_attempts(base):
+        out["unreadable_prior_attempts"] = unreadable
     if diff_by_task:
         out["reward_diff"] = dict(zip(("mean", "low", "high"), bootstrap(diff_by_task, seed)))
     return out

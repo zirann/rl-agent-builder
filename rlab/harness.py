@@ -81,7 +81,7 @@ def tool_outcome(done, data, infra_errors):
     return None
 
 
-async def run_episode(client, model, task_id: str, record, limits: Limits = Limits()) -> dict:
+async def run_episode(client, model, task_id: str, record, limits: Limits = Limits(), *, server=None) -> dict:
     """Run one episode. `record(event)` receives every event; the summary is returned and recorded."""
     started = time.monotonic()
     counters = {"turns": 0, "tool_calls": 0, "experiments": 0, "writes": 0, "no_tool_replies": 0,
@@ -104,11 +104,18 @@ async def run_episode(client, model, task_id: str, record, limits: Limits = Limi
     try:
         reset = await client.reset(task_id=task_id)
         first = reset.observation
+        info = first["data"]
+        if info.get("task_id") != task_id or (server is not None and (
+                not server.get("server_id") or info.get("server_id") != server["server_id"]
+                or info.get("dispatch") != server["dispatch"][task_id]
+                or first.get("remaining_tool_calls") != server["max_tool_calls"])):
+            record({"type": "harness_error", "error": "reset does not match the requested task or server"})
+            return finish(status="harness_error", reward=None, end_reason="server_mismatch")
         tools.extend({"type": "function", "function": spec} for spec in first["data"]["tools"])
         messages.extend([{"role": "system", "content": SYSTEM}, {"role": "user", "content": first["text"]}])
         record({"type": "start", "task_id": task_id, "episode_id": first["data"]["episode_id"], "model": model.label,
                 "model_config": model.config, "limits": limits.__dict__, "harness_version": HARNESS_VERSION,
-                "dispatch": first["data"].get("dispatch"),
+                "dispatch": info.get("dispatch"), "server_id": info.get("server_id"),
                 "seed_given": first["data"].get("seed_given"), "lists": first["data"].get("lists"),
                 "system": SYSTEM, "prompt": first["text"], "tools": tools})
 
