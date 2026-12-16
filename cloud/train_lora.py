@@ -41,12 +41,39 @@ def render(tok, messages, tools, generation_prompt):
                                    enable_thinking=False)
 
 
-def turn_examples(tok, row, max_len, stats, targets="all"):
-    """targets="skip-after-solved" drops, as learning targets, turns that continue working right after a solved
-    development experiment instead of submitting; they stay in later examples' context (exploratory run E5b)."""
+def first_solve(messages):
+    """Cut a trajectory right after its first solved development experiment, keeping the next assistant turn only if
+    it submits. 31% of the original trained turns and 56% of target tokens came after the teacher had already seen
+    "Solved: yes" (fine-tuning diagnosis); the student rarely reaches those states and they teach it to keep going."""
+    for i, m in enumerate(messages):
+        if m["role"] == "tool" and "Solved: yes" in str(m.get("content", "")):
+            cut = messages[:i + 1]
+            nxt = next((j for j in range(i + 1, len(messages)) if messages[j]["role"] == "assistant"), None)
+            if nxt is not None and any(c["function"]["name"] == "submit" for c in messages[nxt].get("tool_calls", [])):
+                cut = messages[:nxt + 1]
+            return cut
+    return messages
+
+
+def recovering(messages, t) -> bool:
+    """The turn answers an experiment that crashed or stayed below the threshold."""
+    return t > 0 and messages[t - 1]["role"] == "tool" and "Solved: no" in str(messages[t - 1].get("content", ""))
+
+
+def turn_examples(tok, row, max_len, stats, targets="all", recovery_weight=1.0):
+    """One (prompt, target, weight) per trained assistant turn.
+
+    targets="skip-after-solved" drops, as learning targets, turns that continue working right after a solved
+    development experiment instead of submitting; they stay in later examples' context (exploratory run E5b).
+    targets="first-solve" cuts each trajectory at its first solved experiment (see first_solve). A row may list its
+    own "targets" (assistant message indices): single-step rows train only the step they were selected for.
+    Turns that answer a failed experiment get `recovery_weight`."""
     messages, tools = normalize(row["messages"]), row["tools"]
+    if targets == "first-solve" and "targets" not in row:
+        messages = first_solve(messages)
+    chosen = set(row["targets"]) if "targets" in row else None
     for t, m in enumerate(messages):
-        if m["role"] != "assistant":
+        if m["role"] != "assistant" or (chosen is not None and t not in chosen):
             continue
         if (targets == "skip-after-solved" and t > 0 and messages[t - 1]["role"] == "tool"
                 and "Solved: yes" in str(messages[t - 1].get("content", ""))
@@ -72,10 +99,12 @@ def turn_examples(tok, row, max_len, stats, targets="all"):
         if len(prompt_ids) + len(target_ids) > max_len:
             stats["skipped_long"] += 1
             continue
+        weight = recovery_weight if recovering(messages, t) else 1.0
         stats["examples"] += 1
         stats["target_tokens"] += len(target_ids)
         stats["prompt_tokens"] += len(prompt_ids)
-        yield prompt_ids, target_ids
+        stats["recovery_turns"] = stats.get("recovery_turns", 0) + (weight != 1.0 or recovering(messages, t))
+        yield prompt_ids, target_ids, weight
 
 
 def resolve_model(name):
@@ -97,7 +126,12 @@ def main():
     ap.add_argument("--accum", type=int, default=8)
     ap.add_argument("--max-len", type=int, default=16384)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--targets", choices=("all", "skip-after-solved"), default="all")
+    ap.add_argument("--targets", choices=("all", "skip-after-solved", "first-solve"), default="all")
+    ap.add_argument("--loss", choices=("token", "turn"), default="token",
+                    help="token: every target token weighs the same (long code turns dominate); turn: every trained "
+                         "turn weighs the same, so decisions are not 8%% of the gradient")
+    ap.add_argument("--recovery-weight", type=float, default=1.0, help="weight of turns that answer a failed experiment")
+    ap.add_argument("--steps", type=int, help="optimizer steps; overrides --epochs, so arms can share one budget")
     ap.add_argument("--dry-run", action="store_true", help="build examples and print stats only")
     args = ap.parse_args()
     import shutil
@@ -113,10 +147,14 @@ def main():
     rows = [json.loads(line) for line in Path(args.data).read_text().splitlines() if line.strip()]
     stats = {"trajectories": len(rows), "examples": 0, "skipped_long": 0, "target_tokens": 0, "prompt_tokens": 0,
              "data_sha256": hashlib.sha256(Path(args.data).read_bytes()).hexdigest()}
-    examples = [ex for row in rows for ex in turn_examples(tok, row, args.max_len, stats, args.targets)]
+    examples = [ex for row in rows
+                for ex in turn_examples(tok, row, args.max_len, stats, args.targets, args.recovery_weight)]
+    n_items = args.steps * args.accum if args.steps else int(len(examples) * args.epochs)
+    stats.update(items=n_items, epochs_equivalent=round(n_items / len(examples), 3), loss=args.loss,
+                 targets=args.targets, recovery_weight=args.recovery_weight)
     print(json.dumps(stats), flush=True)
     if args.dry_run:
-        p, t = examples[0]
+        p, t, w = examples[0]
         print("FIRST TARGET:", repr(tok.decode(t))[:600])
         return
 
@@ -142,7 +180,7 @@ def main():
         model.eval()
         total = count = 0.0
         with torch.no_grad():
-            for prompt_ids, target_ids in examples[:n]:
+            for prompt_ids, target_ids, _ in examples[:n]:
                 total += turn_loss(prompt_ids, target_ids).item() * len(target_ids)
                 count += len(target_ids)
         model.train()
@@ -160,42 +198,43 @@ def main():
     model.print_trainable_parameters()
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
-    total_steps = math.ceil(len(examples) * args.epochs / args.accum)
+    total_steps = math.ceil(n_items / args.accum)
     warmup = max(1, int(0.05 * total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total_steps))))
 
     log = open(Path(args.out).with_suffix(".log.jsonl"), "w")
     order, step, seen, start = [], 0, 0, time.time()
-    n_items = int(len(examples) * args.epochs)
     model.train()
-    accum_loss, accum_tokens = 0.0, 0
+    accum_loss, accum_weight = 0.0, 0.0
     for i in range(n_items):
         if not order:
             order = list(range(len(examples)))
             random.shuffle(order)
-        prompt_ids, target_ids = examples[order.pop()]
+        prompt_ids, target_ids, turn_weight = examples[order.pop()]
         loss = turn_loss(prompt_ids, target_ids)
-        # Token-weighted across the accumulation window: scale each example's mean loss by its target length.
-        (loss * len(target_ids) / 4096).backward()
-        accum_loss += loss.item() * len(target_ids)
-        accum_tokens += len(target_ids)
+        # The window's loss is a weighted mean of each example's mean token loss. "token": weight = target length,
+        # the original token-weighted mean. "turn": weight = 1 (times the recovery weight), every turn counts alike.
+        weight = (len(target_ids) if args.loss == "token" else 1.0) * turn_weight
+        (loss * weight / 4096).backward()
+        accum_loss += loss.item() * weight
+        accum_weight += weight
         seen += len(prompt_ids) + len(target_ids)
         if (i + 1) % args.accum == 0 or i + 1 == n_items:
             for p in params:
                 if p.grad is not None:
-                    p.grad.mul_(4096 / max(1, accum_tokens))
+                    p.grad.mul_(4096 / max(1e-9, accum_weight))
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
-            entry = {"step": step, "of": total_steps, "loss": round(accum_loss / max(1, accum_tokens), 4),
+            entry = {"step": step, "of": total_steps, "loss": round(accum_loss / max(1e-9, accum_weight), 4),
                      "lr": sched.get_last_lr()[0], "tokens_seen": seen, "elapsed_s": round(time.time() - start, 1)}
             print(json.dumps(entry), flush=True)
             log.write(json.dumps(entry) + "\n")
             log.flush()
-            accum_loss, accum_tokens = 0.0, 0
+            accum_loss, accum_weight = 0.0, 0.0
     model.save_pretrained(args.out)
     tok.save_pretrained(args.out)
     after = target_loss()

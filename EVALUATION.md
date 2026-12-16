@@ -67,7 +67,7 @@ For training, collect a separate teacher batch with `--split train --samples 4 -
 python cloud/train_lora.py --data runs/sft.jsonl --model Qwen/Qwen3.5-4B --out runs/student-lora
 ```
 
-[Training](cloud/train_lora.py) turns each retained assistant reply into a prediction target with its preceding context. It weights the loss by target token count over each gradient accumulation window. Serving the adapter is a separate step. This repository does not provision GPUs.
+[Training](cloud/train_lora.py) turns each retained assistant reply into a prediction target with its preceding context. It weights the loss by target token count over each gradient accumulation window. These are the defaults; for ablations, `--targets first-solve` ends each trajectory at its first solved experiment, `--loss turn` gives every trained turn the same weight, `--recovery-weight` up-weights turns that answer a failed experiment, and `--steps` fixes the number of optimizer steps so that arms share one budget. Serving the adapter is a separate step. This repository does not provision GPUs.
 
 ## How to read the published comparison
 
