@@ -181,8 +181,9 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
 
     The reward verifies the control result and the step count verifies that interaction happened; neither shows that
     the result came from what the program learned. A controller with a fixed law that probes the action meanings
-    reaches full marks after one step (review 4, S1). If the program also solves with 1% of the budget, its result
-    does not depend on training: "independent". If it runs cleanly but does not solve: "dependent", evidence that
+    reaches full marks after one step (review 4, S1). If the program also solves with 1% of the budget, the solve did
+    not need the full budget: "independent" (what a controller needing no learning shows, but not proof of it). If it
+    runs cleanly but does not solve: "dependent", evidence that
     training mattered. A crash or other program failure at the small budget proves nothing either way: "inconclusive".
     Limits: a sample-efficient learner can solve with 1% and reads as independent; a program can read its budget and
     behave differently. The verdict and reward never change; this is reported beside them.
@@ -192,7 +193,10 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
     from .tasks import PROGRAM_FAILURES, ResultMismatch, verify
     small = max(1, int(final_runs[0].budget * SMALL_BUDGET_FRACTION))
     runs = [replace(r, budget=small) for r in final_runs]
-    job = sandbox.run(source, task.env.sandbox_config(), runs)
+    try:
+        job = sandbox.run(source, task.env.sandbox_config(), runs)
+    except Exception as exc:  # e.g. a Docker timeout whose cleanup also times out: the solve stays scored (Codex)
+        return {"budget": small, "outcome": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:300]}
     if job.infra_error:
         return {"budget": small, "outcome": "unavailable", "error": job.infra_error[:300]}
     try:

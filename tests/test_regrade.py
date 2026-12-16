@@ -9,25 +9,34 @@ import pytest
 
 import rlab.envs as envs
 from rlab.cli import main
-from rlab.regrade import paired_runs, rescore
+from rlab.regrade import paired_runs, rescore, rescore_batch
 from rlab.tasks import load_tasks
 
 
-def stored_attempt(batch, sample=0, submitted=True):
-    """cliffwalking-build solved with mean return -13 on both runs (threshold -17), as its trace records it."""
+def full_runs():
+    """cliffwalking-build solved with mean return -13 on both runs (threshold -17), as a submit event records it."""
     task = load_tasks()["cliffwalking-build"]
-    runs = [{"name": name, "relabel": relabel, "budget": task.env.budget, "status": "ok", "error": None,
+    return [{"name": name, "relabel": relabel, "budget": task.env.budget, "status": "ok", "error": None,
              "train": {"steps": 10, "episodes": 1, "seconds": 0.1, "curve": []},
              "eval": {"returns": [-13.0] * task.env.eval_episodes, "episodes": task.env.eval_episodes}}
             for name, relabel in (("standard", False), ("relabeled", True))]
+
+
+def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=True):
+    """A finished attempt: the trusted results a submit event keeps, then the end event and result.json."""
+    task = load_tasks()["cliffwalking-build"]
     events = [{"type": "start", "task_id": task.id, "model": "scripted"}]
     if submitted:
         events.append({"type": "tool", "name": "submit", "status": "ok",
-                       "data": {"version": 1, "runs": runs, "verdict": {"reward": 1.0, "solved": True}}})
-    attempt = batch / f"{task.id}__s{sample}" / "attempt-1"
-    attempt.mkdir(parents=True)
-    (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-    return attempt
+                       "data": {"version": 1, "runs": runs or full_runs(), "verdict": {"reward": 1.0, "solved": True}}})
+    end = {"type": "end", "task_id": task.id, "status": "submitted" if submitted else "no_submission", "scored": True,
+           "reward": 1.0 if submitted else 0.0, "solved": submitted}
+    path = batch / f"{task.id}__s{sample}" / f"attempt-{attempt}"
+    path.mkdir(parents=True)
+    (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [end] * ended))
+    if ended:
+        (path / "result.json").write_text(json.dumps(end))
+    return path
 
 
 def stricter_cliffwalking(monkeypatch):
@@ -67,3 +76,44 @@ def test_paired_runs_share_the_list_and_one_seed_per_pair():
     pairs = paired_runs(task, "development", seeds=3)
     assert len({p[0].train_seed for p in pairs}) == 3 and all(p[0].train_seed == p[1].train_seed for p in pairs)
     assert len({p[0].eval_seeds for p in pairs}) == 1 and all(p[0].budget == task.env.budget for p in pairs)
+
+
+def test_a_record_that_lost_or_changed_a_run_is_refused(tmp_path):
+    """Codex (public review): the expected runs were rebuilt from the record being checked, so deleting the failing
+    relabeled run, changing a labeling or budget, or cutting the returns short still rescored as solved. They come
+    from the task now."""
+    tasks = load_tasks()
+    assert rescore(stored_attempt(tmp_path / "ok"), tasks)["same"]
+    standard_only = full_runs()[:1]
+    swapped = full_runs()
+    swapped[1]["relabel"] = False
+    cheaper = full_runs()
+    cheaper[0]["budget"] = cheaper[1]["budget"] = 10
+    short = full_runs()
+    short[0]["eval"]["returns"] = short[1]["eval"]["returns"] = [-13.0]
+    for name, runs in (("standard_only", standard_only), ("swapped", swapped), ("cheaper", cheaper), ("short", short)):
+        row = rescore(stored_attempt(tmp_path / name, runs=runs), tasks)
+        assert not row["same"] and "do not match the task" in row["error"], name
+
+
+def test_the_batch_result_must_agree_with_the_submit_event(tmp_path):
+    attempt = stored_attempt(tmp_path)
+    (attempt / "result.json").write_text(json.dumps({"status": "submitted", "scored": True, "reward": 0.2,
+                                                     "solved": False, "task_id": "cliffwalking-build"}))
+    row = rescore_batch(tmp_path, load_tasks())["rows"][0]
+    assert not row["same"] and "differs" in row["error"]
+
+
+def test_regrade_reads_only_the_attempt_each_job_adopted(tmp_path, capsys):
+    """Codex (public review): every attempt was read. A damaged trace of an attempt that was later rerun stopped the
+    whole regrade, and an interrupted attempt with a submit but no end event counted as a submission."""
+    first = stored_attempt(tmp_path, sample=0, attempt=1, ended=False)
+    (first / "trace.jsonl").write_text('{"type": "start", "task_id": "cliffwa')  # killed mid-write, then rerun
+    stored_attempt(tmp_path, sample=0, attempt=2)
+    stored_attempt(tmp_path, sample=1, attempt=1, ended=False)  # submitted, killed before its end event
+    with pytest.raises(SystemExit) as done:
+        main(["regrade", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert done.value.code == 0
+    assert (out["submissions"], out["changed"], out["not_rescored"]) == (1, 0, {"unfinished": 1})
+    assert out["rows"][0]["attempt"].endswith("__s0/attempt-2")

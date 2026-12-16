@@ -70,7 +70,7 @@ def regrade(sandbox, task, source: str, pairs: list[list], cache: dict | None = 
     return out
 
 
-def rescore(attempt_dir, tasks) -> dict | None:
+def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     """Score a stored submission again from the returns its trace already holds, with the current scoring rule.
 
     No sandbox and no model: the trusted results of the final evaluation (per-episode returns, statuses, training
@@ -78,22 +78,60 @@ def rescore(attempt_dir, tasks) -> dict | None:
     to every past submission exactly. Under unchanged rules it must reproduce the recorded reward, which makes it an
     integrity check of the stored results (Harbor regrades a trial's artifacts the same way). Returns None for an
     attempt without a scored submission.
+
+    What the results must match comes from the task, never from the record being checked: two runs, standard and
+    relabeled, at the task's budget, each with one return per hidden episode. A record with a run removed, a labeling
+    or budget changed, or returns cut short is reported as an error, not rescored (Codex, public review: rebuilding
+    the dispatch from the results let a record without its failing run pass as solved). `adopted` is the result the
+    batch reports for this attempt (result.json or the trace's end event); it must agree as well.
     """
     from .report import load
-    from .sandbox import Run
     events = load(attempt_dir)
     submit = next((e for e in events if e.get("type") == "tool" and e.get("name") == "submit"
                    and e.get("status") == "ok" and (e.get("data") or {}).get("runs")), None)
     if submit is None:
         return None
     start = next(e for e in events if e.get("type") == "start")
-    task, results = tasks[start["task_id"]], submit["data"]["runs"]
-    # the dispatched runs, rebuilt from what the trusted side echoed: names, labelings, budgets, episode counts
-    dispatched = [Run(r["name"], r["relabel"], r["budget"], 0,
-                      tuple(range(len(((r.get("eval") or {}).get("returns")) or [0] * task.env.eval_episodes))),
-                      task.env.train_seconds, task.env.eval_seconds) for r in results]
-    verdict = verify(task.env, results, dispatched)
-    recorded = submit["data"]["verdict"]
-    return {"task": task.id, "recorded_reward": recorded["reward"], "reward": verdict["reward"],
-            "recorded_solved": recorded["solved"], "solved": verdict["solved"],
-            "same": abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]}
+    task, recorded = tasks[start["task_id"]], submit["data"]["verdict"]
+    row = {"task": task.id, "recorded_reward": recorded["reward"], "recorded_solved": recorded["solved"]}
+    try:  # the seeds do not matter here: names, labelings, budget and the number of hidden episodes do
+        verdict = verify(task.env, submit["data"]["runs"], evaluation_runs(task, "final"))
+    except ResultMismatch as exc:
+        return {**row, "error": f"stored results do not match the task: {exc}", "same": False}
+    same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]
+    if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - verdict["reward"]) >= 1e-9
+                                or bool(adopted.get("solved")) != verdict["solved"]):
+        row["error"], same = "the batch's result differs from the submit event", False
+    return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
+
+
+def rescore_batch(batch_dir, tasks) -> dict:
+    """Rescore the submissions a batch adopted: per job, its latest attempt, the one rlab.metrics.collect reports.
+    Earlier attempts were interrupted or unscored and are not read, so a damaged trace there cannot stop the regrade
+    and an interrupted submit is not counted (Codex, public review). What could not be rescored is counted by reason."""
+    from collections import Counter
+    from pathlib import Path
+
+    from .runs import latest_attempt
+    batch_dir = Path(batch_dir)
+    if not batch_dir.is_dir():
+        raise FileNotFoundError(f"no batch directory {batch_dir}")
+    rows, skipped = [], Counter()
+    for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
+        n, result = latest_attempt(job)
+        if result is None:
+            skipped["unfinished"] += 1
+            continue
+        if result.get("status") != "submitted":
+            skipped["scored without a submission" if result.get("scored") else "unscored"] += 1
+            continue
+        attempt = job / f"attempt-{n}"
+        try:
+            row = rescore(attempt, tasks, result)
+        except (OSError, ValueError, KeyError, StopIteration) as exc:
+            row = {"task": job.name.rpartition("__s")[0], "error": f"unreadable trace: {type(exc).__name__}", "same": False}
+        if row is None:
+            row = {"task": job.name.rpartition("__s")[0], "error": "submitted, but the trace has no submit event",
+                   "same": False}
+        rows.append({"attempt": str(attempt), **row})
+    return {"rows": rows, "skipped": dict(skipped)}

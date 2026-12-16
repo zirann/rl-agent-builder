@@ -134,6 +134,8 @@ def main():
     ap.add_argument("--steps", type=int, help="optimizer steps; overrides --epochs, so arms can share one budget")
     ap.add_argument("--dry-run", action="store_true", help="build examples and print stats only")
     args = ap.parse_args()
+    if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
+        ap.error("--steps must be a positive integer")
     import shutil
 
     import torch  # imported here so the data path above can be checked without torch (cloud/check_render.py)
@@ -149,7 +151,9 @@ def main():
              "data_sha256": hashlib.sha256(Path(args.data).read_bytes()).hexdigest()}
     examples = [ex for row in rows
                 for ex in turn_examples(tok, row, args.max_len, stats, args.targets, args.recovery_weight)]
-    n_items = args.steps * args.accum if args.steps else int(len(examples) * args.epochs)
+    if not examples:
+        raise SystemExit(f"no trainable examples: {json.dumps(stats)}")
+    n_items = args.steps * args.accum if args.steps is not None else int(len(examples) * args.epochs)
     stats.update(items=n_items, epochs_equivalent=round(n_items / len(examples), 3), loss=args.loss,
                  targets=args.targets, recovery_weight=args.recovery_weight)
     print(json.dumps(stats), flush=True)

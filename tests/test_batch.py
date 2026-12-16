@@ -536,3 +536,29 @@ def test_the_concurrency_check_detects_swapped_results():
         assert all(rel.session_mismatches(observed[k], expected[(k + shift) % n]) for k in range(n))
     mixed = dict(observed[0], returns=observed[1]["returns"])  # one field from another session is enough
     assert rel.session_mismatches(mixed, expected[0]) == ["returns"]
+
+
+def test_a_batch_reads_its_script_once(tmp_path, monkeypatch):
+    """Codex (public review): the manifest's digest came from one read of the script and every episode's model from
+    another, so a script edited during a long batch ran new steps under the old digest."""
+    import contextlib
+
+    import rlab.cli as cli
+    script = tmp_path / "script.json"
+    script.write_text(json.dumps([["write", "write_file", {"content": "# GOOD\n"}], ["go", "submit", {}]]))
+    seen = {}
+
+    @contextlib.asynccontextmanager
+    async def no_server(args, tasks):
+        yield "http://unused"
+
+    async def fake_run_batch(url, make, jobs, out, concurrency, retries, limits, identity):
+        script.write_text(json.dumps([["write", "write_file", {"content": "# BAD\n"}], ["go", "submit", {}]]))
+        model = make()  # an episode that starts after the edit
+        seen.update(steps=model._steps, config=model.config, manifest=identity["model_config"])
+        return []
+    monkeypatch.setattr(cli, "environment", no_server)
+    monkeypatch.setattr(cli, "run_batch", fake_run_batch)
+    with pytest.raises(SystemExit):
+        cli.main(["batch", "--model", f"scripted:{script}", "--task", "cliffwalking-build", "--out", str(tmp_path / "out")])
+    assert seen["steps"][0][2] == {"content": "# GOOD\n"} and seen["config"] == seen["manifest"]

@@ -194,3 +194,22 @@ def test_reset_records_which_lists_the_episode_uses_without_revealing_them():
     assert default["seed_given"] is False and seeded["seed_given"] is True
     assert set(default["lists"]) == {"development", "hidden"} and default["lists"] != seeded["lists"]
     assert all(len(v) == 12 for v in default["lists"].values())
+
+
+def test_a_failing_learning_check_leaves_the_solve_scored():
+    """Codex (public review): the learning check runs after the verdict. If its run raises (a Docker timeout whose
+    cleanup also times out), the exception must not turn a scored solve into an unscored episode."""
+    import subprocess
+
+    class Flaky(Sandbox):
+        def run(self, source, env, runs, queue_timeout=0):
+            if self.calls == 1:  # the second run is the learning check
+                self.calls += 1
+                raise subprocess.TimeoutExpired(["docker", "rm", "-f", "rlab-job"], 30)
+            return super().run(source, env, runs, queue_timeout)
+    e = RLBuilderEnvironment(TASKS, Flaky(), max_tool_calls=4)
+    e.reset(task_id="b")
+    e.step(ToolCall(tool="write_file", arguments={"content": "x = 1\n"}))
+    out = e.step(ToolCall(tool="submit"))
+    assert out.status == "ok" and out.done and out.reward == 1.0 and out.data["verdict"]["solved"]
+    assert out.data["learning_check"]["outcome"] == "unavailable" and "TimeoutExpired" in out.data["learning_check"]["error"]

@@ -130,19 +130,29 @@ def cmd_run(args):
     return 0 if summary["scored"] else 2
 
 
+def model_factory(spec: str, temperature: float | None, max_tokens: int | None):
+    """One new model per episode. A script file is read once, here, so the digest in the batch manifest and every
+    episode's steps come from the same content even if the file changes during the batch (Codex, public review)."""
+    if spec.startswith("scripted:"):
+        steps = [tuple(s) for s in json.loads(Path(spec[len("scripted:"):]).read_text())]
+        return lambda: models.Scripted(list(steps), label="scripted")
+    return lambda: make_model(spec, temperature, max_tokens)
+
+
 def cmd_batch(args):
     tasks = load_tasks(args.tasks)
     selected = [t for t in tasks.values() if args.split in (None, t.split) and (not args.task or t.id in args.task)]
     jobs = [(t.id, k) for t in selected for k in range(args.samples)]
     print(f"{len(jobs)} episodes ({len(selected)} tasks x {args.samples} samples), concurrency {args.concurrency}")
 
-    probe = make_model(args.model, args.temperature, args.max_tokens)
+    factory = model_factory(args.model, args.temperature, args.max_tokens)
+    probe = factory()
     identity = {"model": args.model, "model_config": probe.config,  # base URL and sampling; never the API key
                 "harness": HARNESS_VERSION}  # the client's code: with --server, the server digest does not cover it
 
     async def go():
         async with environment(args, tasks) as url:
-            return await run_batch(url, lambda: make_model(args.model, args.temperature, args.max_tokens), jobs,
+            return await run_batch(url, factory, jobs,
                                    Path(args.out), args.concurrency, args.retries, Limits(max_turns=args.max_turns),
                                    identity=identity)
     results = asyncio.run(go())
@@ -171,16 +181,20 @@ def cmd_check(args):
 
 def cmd_regrade(args):
     """Score stored submissions again with the current scoring rule, from their stored returns (rlab.regrade)."""
-    from .regrade import rescore
-    tasks, rows = load_tasks(args.tasks), []
-    for batch in map(Path, args.batch_dirs):
-        for attempt in sorted(batch.glob("*/attempt-*")):
-            row = rescore(attempt, tasks)
-            if row is not None:
-                rows.append({"attempt": str(attempt), **row})
+    from collections import Counter
+
+    from .regrade import rescore_batch
+    tasks, rows, skipped = load_tasks(args.tasks), [], Counter()
+    for batch in args.batch_dirs:
+        try:
+            out = rescore_batch(batch, tasks)
+        except FileNotFoundError as exc:
+            raise SystemExit(str(exc))
+        rows += out["rows"]
+        skipped.update(out["skipped"])
     changed = [r for r in rows if not r["same"]]
-    print(json.dumps({"submissions": len(rows), "changed": len(changed), "rows": changed if args.changed else rows},
-                     indent=1))
+    print(json.dumps({"submissions": len(rows), "changed": len(changed), "errors": sum("error" in r for r in rows),
+                      "not_rescored": dict(skipped), "rows": changed if args.changed else rows}, indent=1))
     return 0
 
 
