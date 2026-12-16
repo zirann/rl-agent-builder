@@ -39,7 +39,7 @@ A live run can request one extra model reply for a narrative. Use `--no-narrativ
 | [Scoring](rlab/tasks.py) | Combine the scores from normal and remapped actions. |
 | [Analysis](rlab/metrics.py) | Compare matched tasks and samples, summarize uncertainty and distinguish missed submissions from execution failures. |
 
-A controller can perform well without learning much from training. The two action mappings catch some fixed policies, but a high score alone does not establish how the controller acquired its behavior. Each solved submission also gets a learning check: the program is trained again with 1% of the budget, and whether it still solves is reported beside the reward without changing it. [Evaluation design](EVALUATION.md) explains the check, the control runs and remaining limitations.
+A controller can perform well without learning much from training. The two action mappings catch some fixed policies, but a high score alone does not establish how the controller acquired its behavior. After a solve, a separate learning check tries the program at 1% of its training budget, rounded down to at least one step. A one-step task has no smaller budget, so the check is inconclusive. The reward stays unchanged. [Evaluation design](EVALUATION.md) explains the check, the control runs and remaining limitations.
 
 ## Recover a batch and check its scores
 

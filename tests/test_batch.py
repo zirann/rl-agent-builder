@@ -1306,3 +1306,76 @@ def test_invalid_export_cutoff_cannot_silently_select_nothing():
     for cutoff in [float("nan"), float("inf"), -0.1, 1.1]:
         with pytest.raises(ValueError):
             select([], TASKS, cutoff)
+
+
+def test_a_one_step_task_has_no_smaller_learning_budget():
+    from rlab.evaluation import learning_check
+    from rlab.tasks import evaluation_runs
+    task = TASKS["t0"]
+    calls = []
+
+    class Observed(FakeSandbox):
+        def run(self, source, env, runs, queue_timeout=0):
+            calls.append(runs[0].budget)
+            return super().run(source, env, runs, queue_timeout)
+
+    outcome = learning_check(Observed(), task, "# GOOD", evaluation_runs(task, "final", 1))
+    assert outcome["outcome"] == "inconclusive" and outcome["reason"] and calls == []
+    for budget in (2, 99, 100, 199, 200):
+        learning_check(Observed(), task, "# GOOD", evaluation_runs(task, "final", budget))
+    assert calls == [1, 1, 1, 1, 2]
+
+
+def test_standalone_runs_and_batch_jobs_can_share_a_directory(tmp_path):
+    from rlab.regrade import rescore_batch
+    for other in ("t0__scripted__20261216-120000", "train__s0-other", "file__s-1"):
+        (tmp_path / other).mkdir()
+    batch(tmp_path, solver, [("t0", 0)])
+    stats = rescore_batch(tmp_path, TASKS)
+    assert len(stats["rows"]) == 1 and stats["rows"][0]["same"] and not stats["skipped"]
+    assert [(r["task_id"], r["sample"]) for r in collect(tmp_path)] == [("t0", 0)]
+
+
+@pytest.mark.parametrize("middle,content,want", [([], "", 0), ([("r", "read_file", {})], "# GOOD 2", 1),
+                                                 ([("x", "run_experiment", {})], "# GOOD 2", 0)])
+def test_overwrite_counts_only_saved_untried_versions(tmp_path, middle, content, want):
+    actions = [("w", "write_file", {"content": "# GOOD"}), *middle,
+               ("v", "write_file", {"content": content}), ("go", "submit", {})]
+    batch(tmp_path, lambda: Scripted(actions), [("t0", 0)])
+    assert collect(tmp_path)[0]["quality"]["untested_overwrites"] == want
+
+
+def test_legacy_tool_balance_must_match_the_actual_charges(tmp_path):
+    batch(tmp_path, solver, [("t0", 0)])
+    def edit(events):
+        next(e for e in events if e.get("name") == "write_file")["remaining"] = 0
+    historical_trace(tmp_path, edit)
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+
+
+def test_a_pre_interval_record_cannot_mix_interval_formats(tmp_path):
+    def edit(events):
+        events[0]["harness_version"] = "1"
+        verdict = next(e for e in events if e.get("name") == "run_experiment")["data"]["verdict"]
+        verdict.pop("close_call")
+        verdict["runs"][0].pop("interval")
+    two_versions(tmp_path)
+    historical_trace(tmp_path, edit)
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+
+
+def test_regrade_cache_is_specific_to_the_scoring_rule_and_both_runs(monkeypatch):
+    from dataclasses import replace
+    from rlab.envs import ENVS
+    from rlab.regrade import paired_runs, regrade
+    task = TASKS["t0"]
+    cache, sandbox = {}, FakeSandbox()
+    pairs = paired_runs(task, seeds=1)
+    assert regrade(sandbox, task, "# GOOD", pairs, cache)[0]["solved"]
+    monkeypatch.setitem(ENVS, task.env_id, replace(task.env, solved=-12.0))
+    assert not regrade(sandbox, task, "# GOOD", pairs, cache)[0]["solved"]
+    pairs[0][1] = replace(pairs[0][1], train_seed=1 + pairs[0][1].train_seed)
+    regrade(sandbox, task, "# GOOD", pairs, cache)
+    assert len(cache) == 3

@@ -7,6 +7,7 @@ when the original experiments also changed the budget or the training seed.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -52,11 +53,14 @@ def score(sandbox, task, source: str, runs: list) -> dict:
 
 
 def regrade(sandbox, task, source: str, pairs: list[list], cache: dict | None = None) -> list[dict]:
-    """The program scored on every pair of runs, in order (cached by program, task and seed)."""
-    digest = hashlib.sha256(source.encode()).hexdigest()
+    """Cache within one sandbox image, keyed by program, complete dispatch, scoring code and both runs."""
+    scope = None
+    if cache is not None:
+        scope = (hashlib.sha256(source.encode()).hexdigest(), scoring_digest(),
+                 json.dumps(task.dispatch(), sort_keys=True), getattr(sandbox, "image", None))
     out = []
     for runs in pairs:
-        key = (task.id, digest, runs[0].train_seed, runs[0].budget, runs[0].eval_seeds)
+        key = (scope, tuple(runs))
         if cache is None or key not in cache:
             result = score(sandbox, task, source, runs)
             if cache is not None and "infra_error" not in result:
@@ -100,12 +104,12 @@ def rescore_batch(batch_dir, tasks) -> dict:
     """Rescore the latest attempt per job. A corrupt record fails its job without hiding the rest."""
     from collections import Counter
 
-    from .runs import attempts, read_attempt
+    from .runs import attempts, batch_jobs, read_attempt
     batch_dir = Path(batch_dir)
     if not batch_dir.is_dir():
         raise FileNotFoundError(f"no batch directory {batch_dir}")
     rows, skipped = [], Counter()
-    for job in sorted(p for p in batch_dir.iterdir() if "__s" in p.name):
+    for job, task_id, _ in batch_jobs(batch_dir):
         attempt = job
         try:
             if not job.is_dir():
@@ -125,6 +129,6 @@ def rescore_batch(batch_dir, tasks) -> dict:
                 continue
             row = _rescore(data, task, result)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
-            row = {"task": job.name.rpartition("__s")[0], "error": f"invalid result: {exc}", "same": False}
+            row = {"task": task_id, "error": f"invalid result: {exc}", "same": False}
         rows.append({"attempt": str(attempt), **row})
     return {"rows": rows, "skipped": dict(skipped)}

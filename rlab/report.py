@@ -64,7 +64,8 @@ def render(events: list[dict]) -> str:
         verdict = submit["data"]["verdict"]
         check = submit["data"].get("learning_check")
         if check:
-            out += [f"**Learning check · {check['outcome']}** at {check['budget']} steps. "
+            detail = check.get("reason") or f"Budget of {check['budget']} steps."
+            out += [f"**Learning check · {check['outcome']}**. {detail} "
                     "This budget sensitivity check does not affect the score.", ""]
         out += ["## Verified final evaluation (hidden episodes)", "",
                 "| Run | Status | Mean return | Score | Training steps |", "|---|---|---:|---:|---:|"]

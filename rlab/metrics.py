@@ -13,7 +13,7 @@ from pathlib import Path
 from statistics import fmean
 
 from .report import load
-from .runs import attempt_result, attempts as attempts_of, read_attempt
+from .runs import attempt_result, attempts as attempts_of, batch_jobs, read_attempt
 
 RESAMPLES = 2000
 
@@ -26,11 +26,18 @@ def trajectory_quality(run_dir: Path) -> dict:
 def _trajectory_quality(events):
     tools = [e for e in events if e["type"] == "tool" and e.get("status") != "bad_arguments"]
     ok_versions, crashed_versions, seen, repeats, untested = set(), [], set(), 0, 0
-    for prev, e in zip([None] + tools[:-1], tools):
+    untried = None
+    for e in tools:
+        if e.get("status") != "ok":
+            continue
         data = e.get("data") or {}
-        if e["name"] == "write_file" and prev is not None and prev["name"] == "write_file":
-            untested += 1
+        if e["name"] == "write_file":
+            untested += int(untried is not None)
+            untried = data["version"]
         if e["name"] == "run_experiment" and data.get("verdict"):
+            # A returned crash is an experiment. A refused or interrupted call is not.
+            if data["version"] == untried:
+                untried = None
             statuses = [r["status"] for r in data["verdict"]["runs"]]
             key = (data["version"], data["budget"])
             repeats += key in seen
@@ -52,8 +59,8 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, t
     """One row per job. With `expected`, jobs that never started appear as status "missing" (unscored)."""
     rows = []
     present = set()
-    for job_dir in sorted(p for p in Path(batch_dir).iterdir() if p.is_dir() and "__s" in p.name):
-        present.add((job_dir.name.rpartition("__s")[0], int(job_dir.name.rpartition("__s")[2])))
+    for job_dir, task_id, sample in batch_jobs(Path(batch_dir)):
+        present.add((task_id, sample))
         found = attempts_of(job_dir)
         n, result, events = 0, None, []
         if found:
@@ -63,7 +70,6 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, t
             except (OSError, RecursionError) as exc:
                 raise ValueError(f"cannot read {path}: {exc}") from exc
             result, _ = read_attempt(path, tasks, events=events)
-        task_id, _, sample = job_dir.name.rpartition("__s")
         unscored, unreadable = [], []
         for i, path in found[:-1]:
             try:
@@ -75,7 +81,7 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None, *, t
                 unscored.append(prior["status"])
         if result and not result["scored"]:
             unscored.append(result["status"])
-        row = {"task_id": task_id, "sample": int(sample), "attempts": n, "dir": str(job_dir / f"attempt-{n}"),
+        row = {"task_id": task_id, "sample": sample, "attempts": n, "dir": str(job_dir / f"attempt-{n}"),
                "unscored_attempts": unscored}
         if unreadable:
             row["unreadable_prior_attempts"] = unreadable

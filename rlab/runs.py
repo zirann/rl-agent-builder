@@ -208,6 +208,7 @@ def _check_events(events, task_id, sample, config, task, regrade):
     """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
     previous, spec = None, None
     turn, calls, done, failures, version, trials = 0, [], None, 0, 0, 0
+    remaining = config["server"].get("max_tool_calls") if config else None
     for event in events:
         kind = event["type"]
         if event.get("task_id", task_id) != task_id:
@@ -235,6 +236,11 @@ def _check_events(events, task_id, sample, config, task, regrade):
                 raise ValueError("missing task identifier")
             spec = _dispatch(event, config, task_id, task, regrade)
             if spec:
+                limit = re.search(r"You have ([0-9]+) tool calls in total", event.get("prompt", ""))
+                if limit:
+                    if remaining is not None and remaining != int(limit[1]):
+                        raise ValueError("prompt tool limit differs from server")
+                    remaining = int(limit[1])
                 version = (int(bool(spec["starter"])) if "starter" in spec else
                            int(not event["prompt"].startswith("# Task: build ")))
         elif kind == "model":
@@ -267,6 +273,15 @@ def _check_events(events, task_id, sample, config, task, regrade):
             if event["status"] == "infra_error":
                 failures += 1
             done = _check_tool(event, failures, spec)
+            # Bad arguments never reach the server. Nonterminal infrastructure errors refund a call.
+            if event["status"] != "bad_arguments" and remaining is not None:
+                if event["status"] != "infra_error" or event["done"]:
+                    remaining -= 1
+                if remaining < 0 or ("remaining" in event and not _same(event["remaining"], remaining)):
+                    raise ValueError("incorrect remaining tool budget")
+                exhausted = event["data"].get("end_reason") == "tool_budget_exhausted"
+                if (exhausted and remaining != 0) or (remaining == 0 and not event["done"]):
+                    raise ValueError("tool budget contradicts termination")
             if event["status"] == "ok":
                 data = event["data"]
                 version += int(event["name"] == "write_file")
@@ -342,8 +357,10 @@ def _check_tool(event, failures, spec):
 def _check_runs(runs, verdict, spec):
     """Check observed facts before any reader can reuse the original verdict."""
     recorded = verdict["runs"]
-    early = spec.get("interval_format") == "early" and "close_call" not in verdict
-    masked = spec.get("interval_format") == "masked" and verdict.get("close_call") is False
+    early = (spec.get("interval_format") == "early" and "close_call" not in verdict
+             and all("interval" not in r for r in recorded))
+    masked = (spec.get("interval_format") == "masked" and verdict.get("close_call") is False
+              and all(r["interval"] is None for r in recorded))
     by_name = {r["name"]: r for r in runs}
     if len(runs) != 2 or set(by_name) != {"standard", "relabeled"} or len(recorded) != 2:
         raise ValueError("expected both evaluation runs")
@@ -355,9 +372,9 @@ def _check_runs(runs, verdict, spec):
         if result["budget"] != spec["budget"] or (observed["status"] == "ok"
                                                  and result["eval"]["episodes"] != spec["episodes"]):
             raise ValueError("stored runs do not match the task dispatch")
-        if early and "interval" not in saved:
+        if early:
             observed.pop("interval")
-        elif masked and saved["interval"] is None:
+        elif masked:
             observed["interval"] = None
         if not _same(observed, {k: saved[k] for k in observed}):
             raise ValueError("the submit event's results and its verdict disagree")
@@ -506,6 +523,14 @@ def read_attempt(attempt: Path, tasks=None, *, events=None, regrade=False) -> tu
 
 def attempt_result(attempt: Path, tasks=None) -> dict | None:
     return read_attempt(attempt, tasks)[0]
+
+
+def batch_jobs(root: Path):
+    """Standalone runs in the same directory have a model and timestamp suffix instead."""
+    for path in sorted(root.iterdir()):
+        match = re.fullmatch(r"(.+)__s(0|[1-9][0-9]*)", path.name)
+        if match:
+            yield path, match[1], int(match[2])
 
 
 def attempts(job_dir: Path) -> list[tuple[int, Path]]:
