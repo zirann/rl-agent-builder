@@ -14,6 +14,7 @@ from hypercorn.config import Config
 from openenv.core.env_server.http_server import create_app
 
 from .environment import MAX_TOOL_CALLS, RLBuilderEnvironment, ToolCall, ToolResult
+from .evaluation import certify_suite
 from .sandbox import Sandbox
 from .tasks import Task, suite_identity, tasks_digest
 
@@ -42,7 +43,11 @@ def identity(tasks: dict[str, Task], sandbox, max_tool_calls: int) -> dict:
             "max_tool_calls": max_tool_calls, "suite": suite_identity()}
 
 
-def build_app(tasks: dict[str, Task], sandbox: Sandbox, max_sessions: int = 64, max_tool_calls: int = MAX_TOOL_CALLS):
+def build_app(tasks: dict[str, Task], sandbox: Sandbox, max_sessions: int = 64, max_tool_calls: int = MAX_TOOL_CALLS,
+              log=print):
+    """The only way to build a server, so every server certifies its seed suite first (review 4, I2). The identity
+    on /health is taken after certification, which may redraw a random salt."""
+    certify_suite(tasks, log)
     app = create_app(lambda: RLBuilderEnvironment(tasks, sandbox, max_tool_calls), ToolCall, ToolResult,
                      max_concurrent_envs=max_sessions)
     health = json.dumps({"status": "healthy", "rlab": identity(tasks, sandbox, max_tool_calls)}).encode()

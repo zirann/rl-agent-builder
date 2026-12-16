@@ -6,6 +6,7 @@ could not be reached or answered incompletely; the harness marks such episodes u
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -111,7 +112,10 @@ class Scripted:
 
     def __init__(self, steps: list[tuple[str, str | None, dict | None]], label: str = "scripted"):
         self._steps, self.label, self.model = list(steps), label, label
-        self.config = {"model": label, "steps": len(steps)}
+        # The content, not just the path and length, identifies a script: a batch resumed after the script file
+        # changed must be refused, not credited with the old script's results (review 4, I4).
+        digest = hashlib.sha256(json.dumps(list(steps), sort_keys=True).encode()).hexdigest()[:16]
+        self.config = {"model": label, "steps": len(steps), "sha256": digest}
 
     def complete(self, messages: list[dict], tools: list[dict]) -> Reply:
         if not self._steps:

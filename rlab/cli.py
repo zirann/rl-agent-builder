@@ -34,33 +34,11 @@ def make_model(spec: str, temperature: float | None, max_tokens: int | None):
     return model
 
 
-def certified(tasks: dict, log=print) -> dict:
-    """Refuse a seed suite whose evaluation episodes the exactly optimal policy cannot pass (rlab.evaluation.certify).
-    A random suite is redrawn whole, at most three times; a chosen salt is refused with the failing lists named."""
-    from . import tasks as task_module
-    from .evaluation import certify
-    for redraw in range(4):
-        report = certify(tasks)
-        if report["ok"]:
-            log(f"evaluation suite certified: {len(report['checked'])} episode lists reach the threshold under the "
-                f"optimal policy" + (f"; not checkable (no model): {', '.join(report['not_checkable'])}"
-                                     if report["not_checkable"] else "") + (f"; random salt redrawn {redraw}x" if redraw else ""))
-            return report
-        if not task_module.PROCESS_SALT.startswith("random-") or redraw == 3:
-            break
-        task_module.redraw_random_salt()
-    failed = "; ".join(f"{f['task']} {f['list']} episodes: optimal mean {f['optimal_mean']} < {f['threshold']}"
-                       for f in report["failures"])
-    raise SystemExit(f"evaluation suite refused, no policy can be expected to pass it: {failed}. "
-                     "Choose another RLAB_SEED_SALT.")
-
-
 @asynccontextmanager
 async def environment(args, tasks):
     if args.server:
         yield args.server
         return
-    certified(tasks)
     sandbox = Sandbox(cpus=tuple(range(args.slots)))
     sandbox.remove_orphans(older_than_s=3600)
     async with running(build_app(tasks, sandbox, max_tool_calls=args.max_tool_calls)) as url:
@@ -75,7 +53,6 @@ def cmd_tasks(args):
 
 def cmd_serve(args):
     tasks = load_tasks(args.tasks)
-    certified(tasks)
     sandbox = Sandbox(cpus=tuple(range(args.slots)))
     sandbox.remove_orphans(older_than_s=3600)
     app = build_app(tasks, sandbox, max_sessions=args.sessions, max_tool_calls=args.max_tool_calls)
@@ -97,11 +74,13 @@ def adhoc_task(args, sandbox_factory=None):
     register(key, spec)
     preflight(spec, (sandbox_factory or (lambda: Sandbox(cpus=(0,))))())
     task = Task("adhoc-" + key.removeprefix("adhoc:").replace(";", "-"), key, "build", "adhoc")
-    from .evaluation import list_checks
+    from .evaluation import list_checks, refusal_rate
     for row in list_checks(task):  # a known model: the threshold must be reachable on these episodes
         if not row["reachable"]:
-            raise SystemExit(f"--solved {spec.solved} is above what the optimal policy reaches on the "
-                             f"{row['list']} episodes ({row['optimal_mean']:.3f})")
+            rate = refusal_rate(task)
+            raise SystemExit(f"--solved {spec.solved} is above what the reference optimal policy reaches on the "
+                             f"{row['list']} episodes ({row['optimal_mean']:.3f}). At this threshold it misses "
+                             f"{rate:.0%} of random lists of {spec.eval_episodes} episodes: lower --solved.")
     print(f"ad hoc environment {key}: floor {spec.floor} (measured), solved {spec.solved} ({spec.solved_source}), "
           f"budget {spec.budget} steps", flush=True)
     return task
@@ -173,15 +152,36 @@ def cmd_batch(args):
 
 
 def cmd_check(args):
+    """A diagnostic run outside any server: the lists it used are checked and reported, never silently trusted."""
+    from .evaluation import learning_check, list_checks
     task = load_tasks(args.tasks)[args.task]
     sandbox = Sandbox(cpus=tuple(range(args.slots)))
     runs = evaluation_runs(task, args.purpose)
-    job = sandbox.run(Path(args.file).read_text(), task.env.sandbox_config(), runs)
+    source = Path(args.file).read_text()
+    job = sandbox.run(source, task.env.sandbox_config(), runs)
     if job.infra_error:
         print(json.dumps({"infra_error": job.infra_error}))
         return 2
-    print(json.dumps({"task": task.id, "purpose": args.purpose, **verify(task.env, job.runs, runs),
-                      "seconds": job.seconds}, indent=1))
+    verdict = verify(task.env, job.runs, runs)
+    lists = [{k: r[k] for k in ("list", "optimal_mean", "threshold", "reachable")} for r in list_checks(task)]
+    learning = learning_check(sandbox, task, source, runs) if verdict["solved"] else None
+    print(json.dumps({"task": task.id, "purpose": args.purpose, **verdict, "learning_check": learning,
+                      "lists_checked": lists or "no known model", "seconds": job.seconds}, indent=1))
+
+
+def cmd_regrade(args):
+    """Score stored submissions again with the current scoring rule, from their stored returns (rlab.regrade)."""
+    from .regrade import rescore
+    tasks, rows = load_tasks(args.tasks), []
+    for batch in map(Path, args.batch_dirs):
+        for attempt in sorted(batch.glob("*/attempt-*")):
+            row = rescore(attempt, tasks)
+            if row is not None:
+                rows.append({"attempt": str(attempt), **row})
+    changed = [r for r in rows if not r["same"]]
+    print(json.dumps({"submissions": len(rows), "changed": len(changed), "rows": changed if args.changed else rows},
+                     indent=1))
+    return 0
 
 
 def cmd_summarize(args):
@@ -289,12 +289,23 @@ def main(argv=None):
     p.add_argument("--min-reward", type=float, default=1.0)
     p.set_defaults(func=cmd_export_sft)
 
+    p = sub.add_parser("regrade", help="score stored submissions again with the current rule, without any model")
+    p.add_argument("--tasks", default=str(DEFAULT_TASKS))
+    p.add_argument("batch_dirs", nargs="+")
+    p.add_argument("--changed", action="store_true", help="list only submissions whose verdict changes")
+    p.set_defaults(func=cmd_regrade)
+
     p = sub.add_parser("report", help="rebuild report.md from trace.jsonl")
     p.add_argument("run_dirs", nargs="+")
     p.set_defaults(func=cmd_report)
 
     args = parser.parse_args(argv)
-    sys.exit(args.func(args) or 0)
+    from .evaluation import SuiteRefused
+    try:
+        code = args.func(args)
+    except SuiteRefused as exc:
+        raise SystemExit(str(exc)) from None
+    sys.exit(code or 0)
 
 
 if __name__ == "__main__":

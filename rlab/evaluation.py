@@ -12,6 +12,7 @@ Two observations from an unpublished calibration report (REPORT.md) shape this m
 """
 from __future__ import annotations
 
+import json
 import math
 from functools import lru_cache
 from statistics import fmean, stdev
@@ -43,17 +44,24 @@ def interval(returns: list[float]) -> tuple[float, float]:
 
 # Reachability of evaluation episodes for environments with a known model ---------------------------------------
 
-@lru_cache(maxsize=None)
 def optimal_policy(env_id: str, kwargs_items: tuple = (), max_episode_steps: int | None = None):
     """Exact optimal policy under the episode time limit, by backward induction over the steps that remain.
 
     Returns (policy, value) where policy[t][s] is the best action with t steps left (t = 1..T). Using the time limit
     matters: FrozenLake's stationary policies that are optimal without it split into 0.740 and 0.546 under its
-    100-step limit (REPORT.md 1.2). Returns None for environments without a tabular model.
+    100-step limit (REPORT.md 1.2). Ties between equally good actions go to the lowest action number; another optimal
+    policy can pass or fail a given list differently (review 4, I3), so this is a reference policy, not the only one.
+    Returns None for environments without a tabular model.
     """
+    # Keyword values can be lists (FrozenLake's `desc` map): the cache key is their canonical JSON (review 4).
+    return _optimal_policy(env_id, json.dumps(dict(kwargs_items), sort_keys=True), max_episode_steps)
+
+
+@lru_cache(maxsize=None)
+def _optimal_policy(env_id: str, kwargs_json: str, max_episode_steps: int | None):
     import gymnasium as gym
     import numpy as np
-    env = gym.make(env_id, max_episode_steps=max_episode_steps, **dict(kwargs_items))
+    env = gym.make(env_id, max_episode_steps=max_episode_steps, **json.loads(kwargs_json))
     model = getattr(env.unwrapped, "P", None)
     if model is None or not isinstance(env.observation_space, gym.spaces.Discrete):
         return None
@@ -93,6 +101,19 @@ def optimal_mean(spec, seeds) -> float | None:
     return total / len(seeds)
 
 
+def refusal_rate(task, lists: int = 1000, seed: int = 0) -> float | None:
+    """How often the reference optimal policy misses the threshold on a random list of the task's size: the chance
+    that a list is refused. Monte Carlo over `lists` lists (review 4, I3: an ad hoc Taxi threshold of 8 with 20
+    episodes is refused about half the time, which the refusal should say). None without a known model."""
+    import random
+    rng = random.Random(seed)
+    n = task.env.eval_episodes
+    means = [optimal_mean(task.env, [rng.getrandbits(62) for _ in range(n)]) for _ in range(lists)]
+    if means[0] is None:
+        return None
+    return sum(m < task.env.solved for m in means) / lists
+
+
 def list_checks(task, salt: str | None = None, episode: int | None = None) -> list[dict]:
     """The exactly optimal policy's mean on the development and the hidden list of one episode of `task`, one row per
     list. Empty when the environment has no known model."""
@@ -122,3 +143,69 @@ def certify(tasks: dict, salt: str | None = None) -> dict:
         checked += rows
     failures = [r for r in checked if not r["reachable"]]
     return {"ok": not failures, "checked": checked, "failures": failures, "not_checkable": sorted(uncheckable)}
+
+
+class SuiteRefused(RuntimeError):
+    """A seed suite with a list that not even the reference optimal policy passes, under a salt that may not be
+    redrawn (public or chosen)."""
+
+
+def certify_suite(tasks: dict, log=print) -> dict:
+    """The one certification entry point: every server built with rlab.server.build_app goes through it (review 4,
+    I2). A random suite that fails is redrawn whole, at most three times; a public or chosen salt that fails is
+    refused with the failing lists named. Each episode's own lists are checked again at reset."""
+    from . import tasks as task_module
+    for redraw in range(4):
+        report = certify(tasks)
+        if report["ok"]:
+            log(f"evaluation suite certified: {len(report['checked'])} episode lists reach the threshold under the "
+                f"optimal policy" + (f"; not checkable (no model): {', '.join(report['not_checkable'])}"
+                                     if report["not_checkable"] else "") + (f"; random salt redrawn {redraw}x" if redraw else ""))
+            return report
+        if task_module.SALT_SOURCE != "random" or redraw == 3:
+            break
+        task_module.redraw_random_salt()
+    failed = "; ".join(f"{f['task']} {f['list']} episodes: optimal mean {f['optimal_mean']} < {f['threshold']}"
+                       for f in report["failures"])
+    raise SuiteRefused(f"evaluation suite refused, no policy can be expected to pass it: {failed}. "
+                       "Choose another RLAB_SEED_SALT.")
+
+
+# Learning evidence ------------------------------------------------------------------------------------------------
+
+SMALL_BUDGET_FRACTION = 0.01
+
+
+def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
+    """Train the same program again on the same seeds with 1% of the training budget, both labelings.
+
+    The reward verifies the control result and the step count verifies that interaction happened; neither shows that
+    the result came from what the program learned. A controller with a fixed law that probes the action meanings
+    reaches full marks after one step (review 4, S1). If the program also solves with 1% of the budget, its result
+    does not depend on training: "independent". If it runs cleanly but does not solve: "dependent", evidence that
+    training mattered. A crash or other program failure at the small budget proves nothing either way: "inconclusive".
+    Limits: a sample-efficient learner can solve with 1% and reads as independent; a program can read its budget and
+    behave differently. The verdict and reward never change; this is reported beside them.
+    """
+    from dataclasses import replace
+
+    from .tasks import PROGRAM_FAILURES, ResultMismatch, verify
+    small = max(1, int(final_runs[0].budget * SMALL_BUDGET_FRACTION))
+    runs = [replace(r, budget=small) for r in final_runs]
+    job = sandbox.run(source, task.env.sandbox_config(), runs)
+    if job.infra_error:
+        return {"budget": small, "outcome": "unavailable", "error": job.infra_error[:300]}
+    try:
+        verdict = verify(task.env, job.runs, runs)
+    except ResultMismatch as exc:
+        return {"budget": small, "outcome": "unavailable", "error": str(exc)[:300]}
+    statuses = [r["status"] for r in verdict["runs"]]
+    if verdict["solved"]:
+        outcome = "independent"
+    elif any(s in PROGRAM_FAILURES for s in statuses):
+        outcome = "inconclusive"
+    else:
+        outcome = "dependent"
+    return {"budget": small, "outcome": outcome, "reward": verdict["reward"], "solved": verdict["solved"],
+            "runs": [{"name": r["name"], "status": r["status"], "mean_return": r["mean_return"]}
+                     for r in verdict["runs"]]}

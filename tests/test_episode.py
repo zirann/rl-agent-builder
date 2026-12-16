@@ -105,6 +105,24 @@ def test_malformed_arguments_go_back_to_the_provider_as_an_empty_object():
     assert raw == '{"content": "unterminated' and summary["bad_arguments"] == 1 and summary["scored"]
 
 
+@pytest.mark.parametrize("raw", ['{"x": NaN}', '{"x": 1e400}'])
+def test_non_finite_numbers_in_arguments_are_the_models_format_error(raw):
+    """Review 4, S3: Python's JSON accepts NaN, and 1e400 parses as inf, so such arguments counted as valid and went
+    back to the provider unchanged; a strict provider would then reject every request and the episode end unscored."""
+    sent = []
+
+    class Raw(Scripted):
+        def complete(self, messages, tools):
+            sent.append([m for m in messages if m["role"] == "assistant"])
+            reply = super().complete(messages, tools)
+            if reply.tool_calls and reply.tool_calls[0].name == "read_file":
+                reply.tool_calls[0].arguments = raw
+            return reply
+    summary, _ = asyncio.run(episode(Raw([("r", "read_file", {}), ("s", "submit", {})])))
+    assert summary["bad_arguments"] == 1 and summary["scored"]
+    assert sent[1][0]["tool_calls"][0]["function"]["arguments"] == "{}"
+
+
 def test_provider_failure_is_unscored():
     class Down:
         label, model, config = "down", "down", {}

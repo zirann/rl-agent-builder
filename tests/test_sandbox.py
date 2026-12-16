@@ -4,6 +4,7 @@ Each fixture is a small agent.py. Budgets and time limits are small so the suite
 Run: .venv/bin/python -m pytest -q tests/test_sandbox.py
 """
 import json
+from pathlib import Path
 import os
 import subprocess
 import textwrap
@@ -420,3 +421,23 @@ def test_a_controller_that_guesses_its_labeling_from_the_seed_cannot_pass_both_r
     assert job.infra_error is None
     verdict = verify(ENVS["CartPole-v1"], job.runs, runs)
     assert verdict["reward"] < 0.05 and not verdict["solved"], verdict
+
+
+def test_the_learning_check_tells_a_learner_from_a_route_that_probes_the_labeling(sandbox):
+    """Review 4, S1: a fixed route that probes the action meanings during evaluation solves cliffwalking-build on both
+    labelings after one training step, so the reward cannot tell it from a learner. Trained again with 1% of the
+    budget, the learner fails and the route still solves. Calibration over all references:
+    results/learning-check/calibrate.json."""
+    from rlab.evaluation import learning_check
+    from rlab.tasks import evaluation_runs, load_tasks, verify
+    root = Path(__file__).resolve().parent.parent
+    task = load_tasks()["cliffwalking-build"]
+    runs = evaluation_runs(task, "final", salt="rlab-public-salt-v1")
+    outcomes = {}
+    for name in ("demo/probe_cliffwalking.py", "tasks/references/cliffwalking_qlearning.py"):
+        source = (root / name).read_text()
+        job = sandbox.run(source, task.env.sandbox_config(), runs)
+        assert verify(task.env, job.runs, runs)["solved"], name  # both reach full marks
+        outcomes[name] = learning_check(sandbox, task, source, runs)["outcome"]
+    assert outcomes == {"demo/probe_cliffwalking.py": "independent",
+                        "tasks/references/cliffwalking_qlearning.py": "dependent"}

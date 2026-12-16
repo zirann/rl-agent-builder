@@ -13,12 +13,12 @@ Use Python 3.11, [uv](https://docs.astral.sh/uv/) and Docker with at least four 
 ```sh
 uv venv --python 3.11 .venv
 uv pip install --python .venv/bin/python -e . pytest
-docker build -t rlab-sandbox:3 sandbox
+docker build -t rlab-sandbox:4 sandbox
 RLAB_PUBLIC_SALT=1 .venv/bin/rlab run --task cliffwalking-build \
   --model scripted:demo/cliffwalking_scripted.json --no-narrative --out runs/demo
 ```
 
-The script writes two versions of a CliffWalking learner, tests both, then submits. Open the printed run directory. Start with `report.md` to compare the experiments, then check the actual actions in `trace.jsonl` and the final verdict in `result.json`. `agent.py` holds the submission. Changing the source changes what the sandbox trains.
+The script writes two versions of a CliffWalking learner, tests both, then submits. Open the printed run directory. Start with `report.md` to compare the experiments, then check the actual actions in `trace.jsonl` and the final verdict and learning check in `result.json`. `agent.py` holds the submission. Changing the source changes what the sandbox trains.
 
 For an interactive coding agent, start a compatible chat model server with tool calling and pass its model name and base URL. This example assumes a local server that accepts the client's placeholder credential.
 
@@ -39,7 +39,7 @@ A live run can request one extra model reply for a narrative. Use `--no-narrativ
 | [Scoring](rlab/tasks.py) | Combine the scores from normal and remapped actions. |
 | [Analysis](rlab/metrics.py) | Compare matched tasks and samples, summarize uncertainty and distinguish missed submissions from execution failures. |
 
-A controller can perform well without learning much from training. The two action mappings catch some fixed policies, but a high score alone does not establish how the controller acquired its behavior. [Evaluation design](EVALUATION.md) explains the control runs and remaining limitations.
+A controller can perform well without learning much from training. The two action mappings catch some fixed policies, but a high score alone does not establish how the controller acquired its behavior. Each solved submission also gets a learning check: the program is trained again with 1% of the budget, and whether it still solves is reported beside the reward without changing it. [Evaluation design](EVALUATION.md) explains the check, the control runs and remaining limitations.
 
 ## Recorded results
 
@@ -77,6 +77,7 @@ These are historical measurements. Earlier releases trained the two controllers 
 .venv/bin/rlab tasks
 .venv/bin/python scripts/make_tasks.py --check
 .venv/bin/rlab check demo/hardcoded_cartpole.py --task cartpole-build
+.venv/bin/rlab check demo/probe_cliffwalking.py --task cliffwalking-build
 ```
 
-Both test commands exercise real calibration learners on the CPU. The full test suite also uses Docker. Use a dedicated local Docker engine with no other builder runs in progress. For another Gymnasium environment, see [the custom task example](EVALUATION.md#try-another-environment). The public repository contains the implementation, reusable tests, demonstration scripts and numerical outcomes. Private run archives, model weights and cloud credentials are excluded.
+Both test commands exercise real calibration learners on the CPU. The full test suite also uses Docker. Use a dedicated local Docker engine with no other builder runs in progress. The two `rlab check` commands score a file in the sandbox without a model. The fixed CartPole controller fails the remapped run. The probing CliffWalking route solves both runs, but its learning check reports `independent`. For another Gymnasium environment, see [the custom task example](EVALUATION.md#try-another-environment). The public repository contains the implementation, reusable tests, demonstration scripts and numerical outcomes. Private run archives, model weights and cloud credentials are excluded.

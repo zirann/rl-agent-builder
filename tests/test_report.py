@@ -37,9 +37,8 @@ def test_swapped_columns_wrong_scores_drifted_versions_and_invented_experiments_
     assert kinds(report("| v4 | final | 1.00 | -95.00 | -90.00 |")) == [(4, "standard and relabeled swapped")]
     assert kinds(report("| v3 | tuned | 0.76 | -150.00 | -120.00 |")) == [(3, "score matches none of this version's results")]
     drifted = check_narrative(report("| v2 | tuned | 0.50 | -150.00 | -120.00 |"), EVENTS)["findings"]
-    assert {f["kind"] for f in drifted} == {"score matches none of this version's results",
-                                            "returns match none of this version's results"}
-    assert all(f["matches_version"] == [3] for f in drifted)  # the numbers belong to version 3
+    assert [f["kind"] for f in drifted] == ["score matches none of this version's results"]  # one finding per row
+    assert drifted[0]["matches_version"] == [3]  # the numbers belong to version 3
     assert kinds(report("| v6 | never run | 1.00 | — | — |")) == [(6, "development score for a version never tested")]
     assert kinds(report("| v6 | never run | 0.00 | n/a | n/a |")) == [(6, "untested version listed with a score of 0")]
 
@@ -68,3 +67,17 @@ def test_the_verified_report_lists_every_experiment_by_number_and_version():
     page = render(events)
     assert "| experiment 7 | 10 | 50000 | 1.000 | yes | ok, 92.09 | ok, 93.31 |" in page
     assert "| **submission** | 12 |" in page
+
+
+def test_a_row_must_come_from_one_experiment_and_match_to_its_printed_precision():
+    """Review 4, I6: the check accepted a row whose score came from one experiment and returns from another of the
+    same version, and an integer 0 passed for 0.67 because the tolerance was a whole printed unit."""
+    # Minimal regression fixture: one episode's experiments and submission as numbers, without its transcript.
+    events = [tool("run_experiment", 1, 1, 0.0, None, None), tool("run_experiment", 2, 2, 0.4168, 211.2, 500.0),
+              tool("run_experiment", 2, 3, 0.2817, 150.1, 500.0), tool("run_experiment", 2, 4, 1.0, 500.0, 500.0),
+              tool("submit", 2, None, 0.6698, 500.0, 325.65)]
+    head = "| Version | Standard | Relabeled | Score |\n|---|---|---|---|\n"
+    stitched = check_narrative(head + "| v2 | 500.00 | 325.65 | 1.000 |\n", events)["findings"]
+    assert [f["kind"] for f in stitched] == ["score and returns come from different experiments"]
+    assert check_narrative(head + "| v2 | 500.00 | 325.65 | 0 |\n", events)["findings"][0]["matches_version"] == []
+    assert check_narrative(head + "| v2 | 500.00 | 325.65 | 0.670 |\n", events)["findings"] == []  # the submission

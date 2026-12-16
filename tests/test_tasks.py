@@ -8,13 +8,15 @@ import pytest
 
 from rlab.envs import ENVS
 from rlab.sandbox import Run
-from rlab.tasks import DEFAULT_TASKS, Task, derive_seeds, evaluation_runs, load_tasks, verify
+from rlab.tasks import DEFAULT_TASKS, ResultMismatch, Task, derive_seeds, evaluation_runs, load_tasks, verify
 
 CARTPOLE = ENVS["CartPole-v1"]
 
 
-def run(name, mean=None, status="ok", episodes=4):
-    return {"name": name, "status": status, "error": None if status == "ok" else "boom",
+def run(name, mean=None, status="ok", episodes=4, budget=1000):
+    """A trusted result as the sandbox returns it: it echoes the labeling and budget it was dispatched with."""
+    return {"name": name, "relabel": name == "relabeled", "budget": budget, "status": status,
+            "error": None if status == "ok" else "boom",
             "train": {"steps": 100}, "eval": None if mean is None else {"returns": [mean] * episodes, "episodes": episodes}}
 
 
@@ -186,6 +188,39 @@ def test_every_episode_is_refused_at_reset_when_its_lists_are_unreachable(monkey
     assert e.reset(task_id="cartpole-build").status == "ready"  # no known model: nothing to check
 
 
+def test_a_result_must_carry_the_labeling_and_budget_it_was_dispatched_with():
+    """Review 4, S1: a standard result copied under the relabeled run's name (relabel still False) scored 1.0, because
+    only names were matched. The trusted side's echo of labeling and budget is now checked too."""
+    copied = run("standard", 500.0)
+    forged = dict(copied, name="relabeled")  # relabel stays False
+    with pytest.raises(ResultMismatch, match="labeling or budget"):
+        verify(CARTPOLE, [copied, forged], dispatched())
+    with pytest.raises(ResultMismatch, match="labeling or budget"):
+        verify(CARTPOLE, [run("standard", 500.0, budget=999), run("relabeled", 500.0)], dispatched())
+
+
+def test_ad_hoc_environments_accept_list_valued_keywords():
+    """Review 4: a legal FrozenLake map (`desc`, a list of strings) crashed the optimum's cache with "unhashable
+    type: 'list'"."""
+    from rlab.envs import adhoc_spec, register
+    from rlab.evaluation import list_checks
+    kwargs = {"desc": ["SFFF", "FHFH", "FFFH", "HFFG"], "is_slippery": False}
+    key = "adhoc:FrozenLake-v1;desc-test"
+    register(key, adhoc_spec("FrozenLake-v1", kwargs, solved=1.0))
+    rows = list_checks(Task("adhoc-desc-test", key, "build", "adhoc"))
+    assert [r["reachable"] for r in rows] == [True, True]
+
+
+def test_an_unreachable_ad_hoc_threshold_is_refused_with_its_refusal_rate():
+    """Review 4, I3: an ad hoc Taxi task with the default threshold 8 and 20 episodes is refused, rightly; the refusal
+    now says how often the reference optimum misses such a list (exactly 53.5% by Codex's convolution)."""
+    from rlab.envs import adhoc_spec, register
+    from rlab.evaluation import refusal_rate
+    register("adhoc:Taxi-v3;refusal-test", adhoc_spec("Taxi-v3"))
+    rate = refusal_rate(Task("adhoc-taxi-refusal-test", "adhoc:Taxi-v3;refusal-test", "build", "adhoc"))
+    assert abs(rate - 0.535) < 0.05, rate
+
+
 def test_frozenlake_is_certified_with_the_time_limited_optimum():
     """Without the 100-step limit, going left, down or right at the start are tied (0.8235); with it, left reaches
     0.740 and the others 0.546, below the 0.6 threshold (results/evaluation/REPORT.md 1.2)."""
@@ -197,19 +232,36 @@ def test_frozenlake_is_certified_with_the_time_limited_optimum():
 def test_a_refused_random_suite_is_redrawn_and_a_chosen_one_stops_the_run(monkeypatch):
     import rlab.evaluation as evaluation
     import rlab.tasks as task_module
-    from rlab.cli import certified
+    from rlab.evaluation import SuiteRefused, certify_suite
     verdicts = iter([{"ok": False, "failures": [{"task": "t", "list": "development", "optimal_mean": 6.9,
                                                  "threshold": 7.0}]},
                      {"ok": True, "checked": [1], "failures": [], "not_checkable": []}])
     monkeypatch.setattr(evaluation, "certify", lambda tasks: next(verdicts))
     monkeypatch.setattr(task_module, "PROCESS_SALT", "random-old")
-    certified({}, log=lambda *_: None)
+    monkeypatch.setattr(task_module, "SALT_SOURCE", "random")
+    certify_suite({}, log=lambda *_: None)
     assert task_module.PROCESS_SALT.startswith("random-") and task_module.PROCESS_SALT != "random-old"
     monkeypatch.setattr(evaluation, "certify", lambda tasks: {"ok": False, "failures": [
         {"task": "t", "list": "hidden", "optimal_mean": 6.9, "threshold": 7.0}]})
-    monkeypatch.setattr(task_module, "PROCESS_SALT", "a-chosen-salt")
-    with pytest.raises(SystemExit, match="evaluation suite refused"):
-        certified({}, log=lambda *_: None)
+    # review 4, I2: a chosen salt that happens to start with "random-" used to be taken for a drawn one and replaced
+    for chosen in ("a-chosen-salt", "random-" + format(6069, "032x")):
+        monkeypatch.setattr(task_module, "PROCESS_SALT", chosen)
+        monkeypatch.setattr(task_module, "SALT_SOURCE", "chosen")
+        with pytest.raises(SuiteRefused, match="evaluation suite refused"):
+            certify_suite({}, log=lambda *_: None)
+        assert task_module.PROCESS_SALT == chosen
+
+
+def test_every_server_certifies_its_suite_when_it_is_built(monkeypatch):
+    """Review 4, I2: build_app did not certify, so a program embedding it ran an uncertified suite; only the CLI
+    checked. Building the app now refuses a suite with an unreachable list (check-10313: taxi-improve 6.97 < 7.0)."""
+    import rlab.tasks as task_module
+    from rlab.evaluation import SuiteRefused
+    from rlab.server import build_app
+    monkeypatch.setattr(task_module, "PROCESS_SALT", "check-10313")
+    monkeypatch.setattr(task_module, "SALT_SOURCE", "chosen")
+    with pytest.raises(SuiteRefused, match="taxi-improve development episodes: optimal mean 6.97"):
+        build_app(load_tasks(), sandbox=None, log=lambda *_: None)
 
 
 def test_verdicts_record_their_uncertainty_without_changing_the_rule():

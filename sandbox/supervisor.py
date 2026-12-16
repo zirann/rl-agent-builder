@@ -75,7 +75,11 @@ def run_one(job, run):
     log, log_bytes, server_err = bytearray(), 0, bytearray()
     events, pending = [], b""
     phase, start = "startup", time.monotonic()
-    deadline = start + run["train_seconds"] + 5  # interpreter and Gymnasium import time
+    # Start-up (interpreters, Gymnasium, environments, the learner's ready) has its own limit. The program's training
+    # time starts only when the learner is about to compile agent.py, so a slow start never uses it up (review 4, S3).
+    startup_limit = job.get("startup_seconds", 30)
+    deadline = start + startup_limit
+    timing = {}
     sel = selectors.DefaultSelector()
     sel.register(server.stdout, selectors.EVENT_READ, "events")
     sel.register(server.stderr, selectors.EVENT_READ, "server_err")
@@ -102,11 +106,13 @@ def run_one(job, run):
                 for line in lines:
                     event = json.loads(line)
                     events.append(event)
+                    now = time.monotonic()
                     if event["event"] == "training_started":
-                        phase = "train"
+                        phase, timing["startup"] = "train", round(now - start, 3)
+                        deadline = now + run["train_seconds"]
                     elif event["event"] == "training_finished":
-                        phase = "eval"
-                        deadline = time.monotonic() + run["eval_seconds"]
+                        phase, timing["train"] = "eval", round(now - start - timing.get("startup", 0), 3)
+                        deadline = now + run["eval_seconds"]
         if not any(k.data == "events" for k in sel.get_map().values()) and server.poll() is not None:
             break
 
@@ -117,10 +123,10 @@ def run_one(job, run):
     kill_uids(LEARNER_UID, ENV_UID)
     result = next((e for e in reversed(events) if e["event"] == "result"), None)
     out = {"name": run["name"], "relabel": run["relabel"], "budget": run["budget"],
-           "seconds": round(time.monotonic() - start, 3), "log": log.decode(errors="replace"),
+           "seconds": round(time.monotonic() - start, 3), "timing": timing, "log": log.decode(errors="replace"),
            "log_truncated": log_bytes > len(log)}
     if timed_out and phase == "startup":  # agent.py never started: not the program's time (review of candidate 5)
-        out.update(status="sandbox_error", error=f"the run did not start within {run['train_seconds'] + 5} s")
+        out.update(status="sandbox_error", error=f"the run did not start within {startup_limit} s")
     elif timed_out:
         limit = run["eval_seconds"] if phase == "eval" else run["train_seconds"]
         out.update(status="timeout", error=f"{phase} phase exceeded {limit} s")

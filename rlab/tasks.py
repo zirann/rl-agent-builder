@@ -26,7 +26,7 @@ DEFAULT_TASKS = Path(__file__).resolve().parent.parent / "tasks" / "tasks.jsonl"
 DEFAULT_SALT = "rlab-public-salt-v1"  # the formal runs' salt; opt in with RLAB_PUBLIC_SALT=1 to reproduce them
 
 
-def _process_salt() -> str:
+def _process_salt() -> tuple[str, str]:
     """Fail closed: hidden episodes stay hidden unless a salt is chosen on purpose (review 2, M5).
 
     RLAB_SEED_SALT sets a private salt of at least 32 random characters (independent review of candidate 5: the
@@ -41,20 +41,22 @@ def _process_salt() -> str:
                              "'import secrets; print(secrets.token_hex(16))'. The suite fingerprint on /health and "
                              "in batch.json would let anyone test guesses of a shorter salt and derive the hidden "
                              "episodes.")
-        return salt
+        return salt, "chosen"
     if os.environ.get("RLAB_PUBLIC_SALT") == "1":
-        return DEFAULT_SALT
-    return "random-" + secrets.token_hex(16)
+        return DEFAULT_SALT, "public"
+    return "random-" + secrets.token_hex(16), "random"
 
 
-PROCESS_SALT = _process_salt()
+# Where the salt came from is recorded, not inferred from its text: a chosen salt that happens to start with
+# "random-" must never be redrawn (review 4, I2).
+PROCESS_SALT, SALT_SOURCE = _process_salt()
 
 
 def redraw_random_salt() -> str:
     """Draw a new random salt for this process. Only for random suites, only before any episode starts: used when
     a suite is refused as a whole by rlab.evaluation.certify (seeds are never filtered one by one)."""
     global PROCESS_SALT
-    if not PROCESS_SALT.startswith("random-"):
+    if SALT_SOURCE != "random":
         raise RuntimeError("only a random salt can be redrawn; choose another RLAB_SEED_SALT")
     PROCESS_SALT = "random-" + secrets.token_hex(16)
     return PROCESS_SALT
@@ -65,7 +67,8 @@ def suite_identity(salt: str | None = None) -> dict:
     two suites apart. The fingerprint does not reveal a random salt of 32 or more characters; a guessable one could be
     found by hashing candidates, which is why RLAB_SEED_SALT must be long and random."""
     salt = salt if salt is not None else PROCESS_SALT
-    mode = "public" if salt == DEFAULT_SALT else ("random" if salt.startswith("random-") else "private")
+    mode = ({"chosen": "private"}.get(SALT_SOURCE, SALT_SOURCE) if salt == PROCESS_SALT
+            else "public" if salt == DEFAULT_SALT else "private")
     return {"mode": mode, "fingerprint": hashlib.sha256(f"rlab-suite|{salt}".encode()).hexdigest()[:16]}
 
 
@@ -158,7 +161,8 @@ class ResultMismatch(ValueError):
 def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
     """Score = the lower of the two runs' normalized mean returns; solved = both reach the threshold.
 
-    Each dispatched run must come back exactly once, by name. A run with status "ok" must carry one finite return
+    Each dispatched run must come back exactly once, by name, with the labeling and budget it was dispatched with.
+    A run with status "ok" must carry one finite return
     per dispatched evaluation episode and between 1 and `budget` training steps, as counted by the trusted
     process. Missing, duplicated, incomplete or unknown results raise ResultMismatch instead of being scored.
     A program failure scores 0.
@@ -175,6 +179,8 @@ def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
     scored = []
     for run in expected:
         result = by_name[run.name]
+        if result.get("relabel") is not run.relabel or result.get("budget") != run.budget:  # review 4, S1
+            raise ResultMismatch(f"run {run.name}: labeling or budget differs from what was dispatched")
         status = result.get("status")
         steps = (result.get("train") or {}).get("steps")
         if status == "ok":

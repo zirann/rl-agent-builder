@@ -4,6 +4,7 @@ Uses a fake sandbox so these tests exercise scheduling logic only; tests/test_ep
 """
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -27,7 +28,7 @@ class FakeSandbox:
 
     def run(self, source, env, runs, queue_timeout=0):
         good = "GOOD" in source
-        out = [{"name": r.name, "relabel": r.relabel, "status": "ok" if good else "code_error",
+        out = [{"name": r.name, "relabel": r.relabel, "budget": r.budget, "status": "ok" if good else "code_error",
                 "error": None if good else "Traceback: boom", "train": {"steps": 10, "episodes": 1, "seconds": 0.1, "curve": []},
                 "eval": {"returns": [-13.0] * len(r.eval_seeds), "episodes": len(r.eval_seeds)} if good else None}
                for r in runs]
@@ -416,6 +417,82 @@ def test_an_outcome_is_kept_when_cancelled_while_the_session_closes(tmp_path, mo
     asyncio.run(go())
     saved = json.loads((tmp_path / "a" / "result.json").read_text())
     assert saved["status"] == "submitted" and saved["reward"] == 1.0
+
+
+def test_an_outcome_in_the_trace_is_recovered_not_redrawn(tmp_path, monkeypatch):
+    """Review 4, S2: the end event reached the trace but renaming result.json failed; the resume treated the attempt
+    as unfinished, drew the episode again and kept the new score."""
+    import rlab.runs as runs
+    real = os.replace
+
+    def full_disk(src, dst):
+        if Path(dst).name == "result.json":
+            raise OSError(28, "No space left on device")
+        return real(src, dst)
+    monkeypatch.setattr(runs.os, "replace", full_disk)
+    with pytest.raises(Exception) as stopped:
+        batch(tmp_path, solver, [("t0", 0)], retries=0, timeout=20)
+    assert type(stopped.value).__name__ == "StorageError", repr(stopped.value)
+    monkeypatch.setattr(runs.os, "replace", real)
+    calls = []
+    result, = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0)], retries=0, timeout=20)
+    assert calls == [] and result["status"] == "submitted" and result["reward"] == 1.0
+    assert sorted(p.name for p in (tmp_path / "t0__s0").iterdir()) == ["attempt-1"]
+    assert json.loads((tmp_path / "t0__s0" / "attempt-1" / "result.json").read_text())["reward"] == 1.0
+
+
+def test_a_second_writer_is_refused(tmp_path):
+    """Review 4, S2: two writers on one batch directory both wrote attempts, and the later one replaced the score."""
+    import fcntl
+    holder = (tmp_path / ".batch.lock").open("a")
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)  # stands in for another process holding the batch
+    try:
+        with pytest.raises(Exception) as refused:
+            batch(tmp_path, solver, [("t0", 0)], timeout=20)
+    finally:
+        holder.close()
+    assert type(refused.value).__name__ == "BatchLocked", repr(refused.value)
+    assert not (tmp_path / "t0__s0").exists()
+    with pytest.raises(ValueError, match="appears twice"):  # two jobs on one directory inside one batch
+        batch(tmp_path, solver, [("t0", 0), ("t0", 0)], timeout=20)
+
+
+def test_a_model_that_cannot_be_created_leaves_a_trace(tmp_path):
+    """Review 4, S2: the failure record had a result.json but no trace.jsonl."""
+    def broken():
+        raise ConnectionError("model endpoint misconfigured")
+    result, = batch(tmp_path, broken, [("t0", 0)], retries=0, timeout=20)
+    attempt = tmp_path / "t0__s0" / "attempt-1"
+    events = [json.loads(line) for line in (attempt / "trace.jsonl").read_text().splitlines()]
+    assert [e["type"] for e in events][-2:] == ["harness_error", "end"] and "misconfigured" in events[-2]["error"]
+    assert events[-1] == json.loads((attempt / "result.json").read_text()) == result
+
+
+def test_interrupted_attempts_are_rerun_a_bounded_number_of_times(tmp_path):
+    """An attempt killed mid-episode leaves no outcome and is rerun on resume; after three such attempts the job
+    stops instead of spending model calls on every restart."""
+    job = tmp_path / "t0__s0"
+    for n in (1, 2, 3):
+        (job / f"attempt-{n}").mkdir(parents=True)
+        (job / f"attempt-{n}" / "trace.jsonl").write_text('{"type": "start", "task_id": "t0"}\n')
+    calls = []
+    result, = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0)], timeout=20)
+    assert calls == [] and result["status"] == "harness_error" and "interrupted" in result["error"]
+
+
+def test_a_changed_script_is_a_different_model(tmp_path):
+    """Review 4, I4: a script file edited in place kept its path, label and step count, so a resumed batch reused the
+    old script's results as the new one's."""
+    steps = [("write", "write_file", {"content": "# GOOD\n"}), ("go", "submit", {})]
+    edited = [("write", "write_file", {"content": "# BAD\n"}), ("go", "submit", {})]
+    first, second = Scripted(steps, label="s"), Scripted(edited, label="s")
+    assert first.config != second.config
+    batch(tmp_path, lambda: Scripted(steps, label="s"), [("t0", 0)], timeout=20,
+          identity={"model": "scripted:fixture.json", "model_config": first.config})
+    with pytest.raises(Exception) as refused:
+        batch(tmp_path, lambda: Scripted(edited, label="s"), [("t0", 0)], timeout=20,
+              identity={"model": "scripted:fixture.json", "model_config": second.config})
+    assert type(refused.value).__name__ == "ConfigMismatch", repr(refused.value)
 
 
 def test_a_batch_refuses_to_resume_under_another_configuration(tmp_path):

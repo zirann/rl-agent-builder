@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import threading
 import traceback
 import uuid
@@ -15,7 +16,7 @@ from typing import Any
 from openenv.core.env_server.interfaces import Environment
 from openenv.core.env_server.types import Action, Observation, State
 
-from .evaluation import list_checks
+from .evaluation import learning_check, list_checks
 from .sandbox import MAX_SOURCE_BYTES, Sandbox
 from .tasks import ResultMismatch, Task, evaluation_runs, verify
 
@@ -76,8 +77,8 @@ def prompt(task: Task, max_tool_calls: int) -> str:
         "- Use classic reinforcement learning (Sutton & Barto): tabular Q-learning or SARSA, Monte Carlo control, "
         "linear function approximation such as tile coding, SARSA(lambda), REINFORCE or actor-critic with linear features.",
         "", "## How you are scored",
-        "After you submit, agent.py is trained from scratch twice with fresh seeds: once with the standard action labels "
-        "and once with the actions relabeled in a hidden way (the same relabeling during that run's training and "
+        "After you submit, agent.py is trained from scratch twice with one fresh training seed: once with the standard "
+        "action labels and once with the actions relabeled in a hidden way (the same relabeling during that run's training and "
         f"evaluation). Each trained policy plays {spec.eval_episodes} unseen episodes. Run score = (mean return - "
         f"{num(spec.floor)}) / ({spec.solved} - {num(spec.floor)}), clipped to [0, 1]. Your score is the lower of the "
         "two runs. "
@@ -97,6 +98,18 @@ def prompt(task: Task, max_tool_calls: int) -> str:
     if task.hint:
         parts += ["", task.hint]
     return "\n".join(parts)
+
+
+def brief(error: str) -> str:
+    """What the model reads about an infrastructure failure: one short line. The full diagnostic stays in the tool
+    result's data and the trace, so a long one cannot crowd the model's context (review 4, S3)."""
+    line = (error or "unknown").strip().splitlines()[0] if (error or "").strip() else "unknown"
+    return line if len(line) <= 120 else line[:117] + "..."
+
+
+def fingerprint(seeds) -> str:
+    """Identifies an evaluation list in records without revealing its seeds."""
+    return hashlib.sha256(json.dumps(list(seeds)).encode()).hexdigest()[:12]
 
 
 def numbered(source: str) -> str:
@@ -170,10 +183,13 @@ class RLBuilderEnvironment(Environment):
             self.source, self.version, self.used, self.trials, self.done = self.task.starter or "", 0, 0, 0, False
             if self.source:
                 self.version = 1
+            lists = {name: fingerprint(evaluation_runs(self.task, purpose, episode=episode_seed)[0].eval_seeds)
+                     for name, purpose in (("development", "trial-1"), ("hidden", "final"))}
             return ToolResult(text=prompt(self.task, self.max_tool_calls), tool="reset", status="ready",
                               remaining_tool_calls=self.max_tool_calls,
                               data={"task_id": self.task.id, "env_id": self.task.env_id, "kind": self.task.kind,
-                                    "split": self.task.split, "tools": TOOLS, "episode_id": self.episode_id})
+                                    "split": self.task.split, "tools": TOOLS, "episode_id": self.episode_id,
+                                    "seed_given": episode_seed is not None, "lists": lists})
 
     @property
     def state(self) -> State:
@@ -214,12 +230,12 @@ class RLBuilderEnvironment(Environment):
         detail = {"infra_error": error, "traceback": traceback.format_exc()[-1500:]}
         if tool == "submit" or self.done:
             self.done = True
-            return self._result(tool, "infra_error", f"The environment failed while running {tool} ({error}). "
+            return self._result(tool, "infra_error", f"The environment failed while running {tool} ({brief(error)}). "
                                 "This is not your fault. This episode is unscored.", done=True, reward=None,
                                 data={"end_reason": "infra_error", **detail})
         self.used -= 1
-        return self._result(tool, "infra_error", f"The environment failed while running {tool} ({error}). This is "
-                            "not your fault and the call was not counted. Try again.", data=detail)
+        return self._result(tool, "infra_error", f"The environment failed while running {tool} ({brief(error)}). "
+                            "This is not your fault and the call was not counted. Try again.", data=detail)
 
     # Tools ---------------------------------------------------------------------------------
     def _result(self, tool, status, text, **fields) -> ToolResult:
@@ -271,7 +287,7 @@ class RLBuilderEnvironment(Environment):
         if verdict is None:
             self.used -= 1  # our failure, not the agent's: refund the call before reporting the budget
             return self._result("run_experiment", "infra_error", f"The experiment could not run (infrastructure error: "
-                                f"{error}). This call was not counted. Try again.", data={"infra_error": error})
+                                f"{brief(error)}). This call was not counted. Try again.", data={"infra_error": error})
         self.trials = trial
         lines = [f"Experiment {self.trials} on agent.py version {self.version} "
                  f"(training budget {budget or limit} steps; development episodes):"]
@@ -297,14 +313,19 @@ class RLBuilderEnvironment(Environment):
         job, verdict, error = self._evaluate("final", None)
         if verdict is None:
             return self._result("submit", "infra_error", f"Final evaluation failed (infrastructure error: "
-                                f"{error}). This episode is unscored.", done=True, reward=None,
+                                f"{brief(error)}). This episode is unscored.", done=True, reward=None,
                                 data={"end_reason": "infra_error", "infra_error": error})
         lines = [f"Submitted agent.py version {self.version}. Final evaluation on hidden episodes:"]
         for run, score in paired(job, verdict):
             lines += summarize_run(run, score)[:1] + ([f"  error: {run['error'][:300]}"] if run.get("error") else [])
         lines.append(f"Final score: {shown(verdict['reward'])}. Solved: {'yes' if verdict['solved'] else 'no'}."
                      + (" (a close call: within the ± range of the threshold)" if verdict.get("close_call") else ""))
+        # Beside the verdict, never inside it: does the solve depend on training? (rlab.evaluation.learning_check)
+        learning = (learning_check(self.sandbox, self.task, self.source,
+                                   evaluation_runs(self.task, "final", episode=self.episode_seed))
+                    if verdict["solved"] else None)
         return self._result("submit", "ok", "\n".join(lines), done=True, reward=verdict["reward"],
                             data={"end_reason": "submitted", "version": self.version, "verdict": verdict,
+                                  "learning_check": learning,
                                   "runs": job.runs, "seconds": job.seconds, "queue_seconds": job.queue_seconds,
                                   "sha256": hashlib.sha256(self.source.encode()).hexdigest(), "source": self.source})

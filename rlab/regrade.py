@@ -1,0 +1,99 @@
+"""Regrade: score stored programs again under one fixed environment version, without asking any model.
+
+A trajectory's scores were measured once, with whatever budget the model chose and a training seed that changed with
+every experiment. They cannot show on their own that a code change helped: 14 of the 56 recovery steps first picked
+for fine-tuning also raised the budget, and pendulum-improve s0's 0.314 -> 0.907 came with 3,000 -> 12,000 steps
+(Codex). A regrade fixes everything but the program: the image, the evaluation list, the budget (the task's full
+budget unless given) and a set of training seeds shared by every program compared, so two versions of one program are
+compared seed by seed. It reuses the sandbox and `verify`; stored artifacts (agent.py, written versions) are the only
+input, the same idea as Harbor's regrade of a trial's artifacts with a new verifier.
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+
+from .tasks import DEFAULT_SALT, PROGRAM_FAILURES, ResultMismatch, derive_seeds, evaluation_runs, verify
+
+
+SCORING_FILES = ("rlab/tasks.py", "rlab/envs.py", "rlab/sandbox.py", "rlab/evaluation.py", "rlab/regrade.py",
+                 "sandbox/supervisor.py", "sandbox/envserver.py", "sandbox/learner.py", "sandbox/Dockerfile")
+
+
+def scoring_digest() -> str:
+    """Fingerprint of the code that decides a regrade's result (not the CLI or the harness): with the image id and the
+    seed suite, what a stored regrade row must match before it is reused."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    digest = hashlib.sha256()
+    for name in SCORING_FILES:
+        digest.update(name.encode() + b"\0" + (root / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def paired_runs(task, lists: str = "development", seeds: int = 3, budget: int | None = None,
+                salt: str = DEFAULT_SALT) -> list[list]:
+    """`seeds` pairs of runs (standard, relabeled) on one evaluation list; pair k trains with regrade seed k."""
+    base = evaluation_runs(task, "final" if lists == "hidden" else "trial-1", budget, salt)
+    return [[replace(run, train_seed=seed % 2**31) for run in base]
+            for seed in derive_seeds(task.id, "regrade-train", seeds, salt)]
+
+
+def score(sandbox, task, source: str, runs: list) -> dict:
+    """One verdict, summarized; an infrastructure failure or a mismatched result is reported, never scored."""
+    job = sandbox.run(source, task.env.sandbox_config(), runs)
+    if job.infra_error:
+        return {"infra_error": job.infra_error[:300]}
+    try:
+        verdict = verify(task.env, job.runs, runs)
+    except ResultMismatch as exc:
+        return {"infra_error": f"result mismatch: {exc}"[:300]}
+    statuses = [r["status"] for r in verdict["runs"]]
+    return {"reward": verdict["reward"], "solved": verdict["solved"], "statuses": statuses,
+            "runs_ok": all(s == "ok" for s in statuses), "program_failure": any(s in PROGRAM_FAILURES for s in statuses),
+            "means": [r["mean_return"] for r in verdict["runs"]], "train_seed": runs[0].train_seed}
+
+
+def regrade(sandbox, task, source: str, pairs: list[list], cache: dict | None = None) -> list[dict]:
+    """The program scored on every pair of runs, in order (cached by program, task and seed)."""
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    out = []
+    for runs in pairs:
+        key = (task.id, digest, runs[0].train_seed, runs[0].budget, runs[0].eval_seeds)
+        if cache is None or key not in cache:
+            result = score(sandbox, task, source, runs)
+            if cache is not None and "infra_error" not in result:
+                cache[key] = result
+        else:
+            result = cache[key]
+        out.append(result)
+    return out
+
+
+def rescore(attempt_dir, tasks) -> dict | None:
+    """Score a stored submission again from the returns its trace already holds, with the current scoring rule.
+
+    No sandbox and no model: the trusted results of the final evaluation (per-episode returns, statuses, training
+    steps, labeling, budget) are in the submit event, so a change of floor, threshold or reward shape can be applied
+    to every past submission exactly. Under unchanged rules it must reproduce the recorded reward, which makes it an
+    integrity check of the stored results (Harbor regrades a trial's artifacts the same way). Returns None for an
+    attempt without a scored submission.
+    """
+    from .report import load
+    from .sandbox import Run
+    events = load(attempt_dir)
+    submit = next((e for e in events if e.get("type") == "tool" and e.get("name") == "submit"
+                   and e.get("status") == "ok" and (e.get("data") or {}).get("runs")), None)
+    if submit is None:
+        return None
+    start = next(e for e in events if e.get("type") == "start")
+    task, results = tasks[start["task_id"]], submit["data"]["runs"]
+    # the dispatched runs, rebuilt from what the trusted side echoed: names, labelings, budgets, episode counts
+    dispatched = [Run(r["name"], r["relabel"], r["budget"], 0,
+                      tuple(range(len(((r.get("eval") or {}).get("returns")) or [0] * task.env.eval_episodes))),
+                      task.env.train_seconds, task.env.eval_seconds) for r in results]
+    verdict = verify(task.env, results, dispatched)
+    recorded = submit["data"]["verdict"]
+    return {"task": task.id, "recorded_reward": recorded["reward"], "reward": verdict["reward"],
+            "recorded_solved": recorded["solved"], "solved": verdict["solved"],
+            "same": abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]}

@@ -23,7 +23,7 @@ from pathlib import Path
 from rlab.cli import make_model
 from rlab.models import ProviderError, Scripted
 from rlab.runs import run_batch, run_to_dir
-from rlab.sandbox import JobResult, Sandbox
+from rlab.sandbox import IMAGE, JobResult, Sandbox
 from rlab.server import build_app, running
 from rlab.tasks import evaluation_runs, load_tasks
 
@@ -263,15 +263,23 @@ def resume(episodes=12, kill_after=25):
         mine = [e for e in events if e.get("id", "").startswith(short) and e.get("time", 0) >= int(killed_at) - 1]
         actions = [e.get("Action") or e.get("status") for e in mine]
         died = next((e for e in mine if (e.get("Action") or e.get("status")) == "die"), None)
+        # timeNano and time.time() share the wall clock; the old integer `time` gave 0.1 s to two deaths 0.68 s
+        # apart (review 4, M2)
+        died_at = died["timeNano"] / 1e9 if died and "timeNano" in died else (died or {}).get("time")
         fates[short] = {"actions": actions,
                         "removed_by": "docker rm -f (killed)" if "kill" in actions else
                                       ("exited on its own, then --rm" if died else "unknown"),
                         "exit_code": (died or {}).get("Actor", {}).get("Attributes", {}).get("exitCode"),
-                        "seconds_after_kill": round(died["time"] - killed_at, 1) if died else None,
-                        "before_rerun_started": died["time"] <= rerun_started if died else None}
+                        "seconds_after_kill": round(died_at - killed_at, 3) if died else None,
+                        "before_rerun_started": died_at <= rerun_started if died else None}
     after = {p.name: sorted(a.name for a in p.glob("attempt-*")) for p in out.iterdir() if p.is_dir()}
     results = [json.loads((out / name / attempts[-1] / "result.json").read_text()) for name, attempts in after.items()]
-    summary = {"episodes": episodes, "killed_after_s": kill_after, "finished_before_kill": len(finished_before),
+    summary = {"commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                                        cwd=ROOT).stdout.strip(),
+               "image_id": subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE],
+                                          capture_output=True, text=True).stdout.strip(),
+               "killed_at": killed_at, "episodes": episodes, "killed_after_s": kill_after,
+               "finished_before_kill": len(finished_before),
                "partial_before_kill": len(partial_before), "containers_alive_after_kill": len(survivors),
                "their_fate": fates, "rerun_seconds": round(rerun_finished - rerun_started, 1),
                "finished_rerun": sum(after[n] != before[n] for n in finished_before),

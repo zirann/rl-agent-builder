@@ -16,13 +16,14 @@ import uuid
 from dataclasses import asdict, dataclass
 
 _ENTROPY = random.SystemRandom()
-# candidate 6: the learner reports ready before agent.py runs, so failures before it are the sandbox's.
-# rlab-sandbox:2 ran candidate 5, rlab-sandbox:1 candidates 2-4. RLAB_SANDBOX_IMAGE runs every component on another
-# image, e.g. one just built from a clean clone.
-DEFAULT_IMAGE = "rlab-sandbox:3"
+# candidate 7: start-up has its own limit and the training clock starts at ready; candidate 6 added ready.
+# rlab-sandbox:3 ran candidate 6, :2 candidate 5, :1 candidates 2-4. RLAB_SANDBOX_IMAGE runs every component on
+# another image, e.g. one just built from a clean clone.
+DEFAULT_IMAGE = "rlab-sandbox:4"
 IMAGE = os.environ.get("RLAB_SANDBOX_IMAGE", DEFAULT_IMAGE)
 MAX_SOURCE_BYTES = 64_000
-STARTUP_SECONDS = 30
+STARTUP_SECONDS = 30      # container start
+RUN_STARTUP_SECONDS = 30  # inside a run: interpreters, Gymnasium, environments, until agent.py is about to compile
 
 
 def clean(value):
@@ -111,8 +112,8 @@ class Sandbox:
 
     def _execute(self, source, env, runs, cpu):
         name = f"rlab-{uuid.uuid4().hex[:12]}"
-        job = {"source": source, "env": env, "runs": [asdict(r) for r in runs]}
-        limit = sum(r.train_seconds + 5 + r.eval_seconds for r in runs) + STARTUP_SECONDS
+        job = {"source": source, "env": env, "runs": [asdict(r) for r in runs], "startup_seconds": RUN_STARTUP_SECONDS}
+        limit = sum(RUN_STARTUP_SECONDS + r.train_seconds + r.eval_seconds for r in runs) + STARTUP_SECONDS
         try:
             proc = subprocess.run(self.command(name, cpu), input=json.dumps(job).encode(),
                                   capture_output=True, timeout=limit)

@@ -1,13 +1,14 @@
 """Run episodes into directories, many at a time, with resume and retries of unscored attempts.
 
 Layout: OUT/<task_id>__s<k>/attempt-<n>/{trace.jsonl, agent.py, report.md, result.json}
-result.json is written last and atomically, so its presence marks a finished attempt. On resume,
-a job whose latest attempt is scored is skipped; an unscored or unfinished job gets a new attempt.
-Earlier attempts are never deleted.
+result.json is written atomically once the episode ends; the trace's end event, written just before it, also
+marks a finished attempt. On resume, a job whose latest attempt is scored is skipped; an unscored or unfinished job
+gets a new attempt. Earlier attempts are never deleted.
 """
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import time
@@ -108,22 +109,46 @@ def write_views(out: Path) -> None:
             pass
 
 
+def attempt_result(attempt: Path) -> dict | None:
+    """The outcome of one attempt: its result.json, or else the end event its trace closes with.
+
+    The end event is written to the trace before result.json is renamed into place, so an interruption between the
+    two leaves a complete outcome behind (review 4, S2: the old resume skipped it and drew the episode again). The
+    trace counts only if it parses completely and its end event belongs to this job's task.
+    """
+    result = attempt / "result.json"
+    if result.exists():
+        return json.loads(result.read_text())
+    try:
+        events = [json.loads(line) for line in (attempt / "trace.jsonl").read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+    end = next((e for e in reversed(events) if e.get("type") == "end"), None)
+    task_id = attempt.parent.name.rpartition("__s")[0]
+    if end is None or "scored" not in end or end.get("task_id") != task_id:
+        return None
+    return end
+
+
+def attempts(job_dir: Path) -> list[tuple[int, Path]]:
+    return sorted((int(p.name.split("-")[1]), p) for p in job_dir.glob("attempt-*"))
+
+
 def latest_attempt(job_dir: Path) -> tuple[int, dict | None]:
-    attempts = sorted((int(p.name.split("-")[1]), p) for p in job_dir.glob("attempt-*"))
-    if not attempts:
+    found = attempts(job_dir)
+    if not found:
         return 0, None
-    n, path = attempts[-1]
-    result = path / "result.json"
-    return n, json.loads(result.read_text()) if result.exists() else None
+    n, path = found[-1]
+    return n, attempt_result(path)
 
 
 def unscored_on_disk(job_dir: Path) -> int:
-    count = 0
-    for attempt in job_dir.glob("attempt-*"):
-        result = attempt / "result.json"
-        if result.exists() and json.loads(result.read_text())["status"] in UNSCORED:
-            count += 1
-    return count
+    return sum(1 for _, a in attempts(job_dir) if (r := attempt_result(a)) is not None and r["status"] in UNSCORED)
+
+
+def unfinished_on_disk(job_dir: Path) -> int:
+    """Attempts that left no outcome at all: the process was killed mid-episode."""
+    return sum(1 for _, a in attempts(job_dir) if attempt_result(a) is None)
 
 
 class ConfigMismatch(RuntimeError):
@@ -155,15 +180,28 @@ def check_manifest(out: Path, config: dict) -> None:
 
 
 def write_loss(attempt: Path, task_id: str, error: str) -> dict:
-    """An attempt that ended without an outcome, written down as unscored so it uses up the retry limit on resume too."""
+    """An attempt that ended without an outcome, written down as unscored so it uses up the retry limit on resume too.
+    Its trace gets the failure and the end event as well, so no result.json is without a trace (review 4, S2)."""
     result = {"type": "end", "task_id": task_id, "status": "harness_error", "reward": None, "scored": False,
               "error": error[:300]}
     try:
         attempt.mkdir(parents=True, exist_ok=True)
+        with (attempt / "trace.jsonl").open("a") as trace:
+            if trace.tell() == 0:
+                trace.write(json.dumps({"type": "start", "task_id": task_id, "started": False}) + "\n")
+            trace.write(json.dumps({"type": "harness_error", "error": error[:500]}) + "\n")
+            trace.write(json.dumps(result) + "\n")
         write_atomic(attempt / "result.json", json.dumps(result, indent=1))
     except OSError as exc:
         raise StorageError(f"cannot write {attempt / 'result.json'}: {exc}") from exc
     return result
+
+
+class BatchLocked(RuntimeError):
+    """Another process (or another call in this one) is writing this batch directory."""
+
+
+MAX_UNFINISHED = 3  # attempts without any outcome (killed mid-episode) before a job stops instead of starting again
 
 
 async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path, concurrency: int,
@@ -172,13 +210,29 @@ async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path
 
     A job gets at most 1 + `retries` attempts that end unscored. Unscored attempts are counted on disk, so the limit
     survives resumes; an attempt that fails without an outcome is written down as harness_error so it counts too
-    (review 3, S2). An outcome already on disk is never redrawn. Attempts a killed process left without a result are
-    rerun on resume. A storage failure stops the whole batch.
+    (review 3, S2). An outcome already on disk, in result.json or as the end event of its trace, is never redrawn
+    (review 4, S2). Attempts a killed process left without any outcome are rerun on resume, at most MAX_UNFINISHED
+    times. One writer per batch directory: a second one is refused. A storage failure stops the whole batch.
     """
+    if len(set(jobs)) != len(jobs):
+        raise ValueError("a job appears twice: two writers would race for one directory")
     try:
         out.mkdir(parents=True, exist_ok=True)
+        lock = (out / ".batch.lock").open("a")
     except OSError as exc:
         raise StorageError(f"cannot create {out}: {exc}") from exc
+    try:  # one writer per batch directory, across processes and within one (review 4, S2)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise BatchLocked(f"{out} is being written by another batch; wait for it or use another --out") from None
+    try:
+        return await _run_locked(url, make_model, jobs, out, concurrency, retries, limits, log, identity)
+    finally:
+        lock.close()
+
+
+async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, limits, log, identity) -> list[dict]:
     if identity is not None:  # what produced these results: refuse to mix configurations on resume
         server = await asyncio.to_thread(server_identity, url)
         check_manifest(out, {"server": server, "client": identity, "limits": dict(limits.__dict__)})
@@ -188,12 +242,22 @@ async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path
     async def job(task_id: str, sample: int) -> dict:
         job_dir = out / f"{task_id}__s{sample}"
         n, result = latest_attempt(job_dir)
+        if result is not None and not (job_dir / f"attempt-{n}" / "result.json").exists():
+            # the end event reached the trace but result.json did not reach disk: rebuild it, never redraw
+            log(f"recovered {job_dir.name} attempt {n} from its trace")
+            try:
+                write_atomic(job_dir / f"attempt-{n}" / "result.json", json.dumps(result, indent=1))
+            except OSError as exc:
+                raise StorageError(f"cannot write {job_dir / f'attempt-{n}' / 'result.json'}: {exc}") from exc
         while True:
             if result is not None and result["status"] not in UNSCORED:
                 return result
             if unscored_on_disk(job_dir) > retries:
                 return result or {"status": "harness_error", "task_id": task_id, "sample": sample, "scored": False,
                                   "error": "no attempt produced a result"}
+            if unfinished_on_disk(job_dir) >= MAX_UNFINISHED:
+                return {"status": "harness_error", "task_id": task_id, "sample": sample, "scored": False,
+                        "error": f"{MAX_UNFINISHED} attempts were interrupted without an outcome; not starting another"}
             n += 1
             async with gate:
                 log(f"start {job_dir.name} attempt {n}")

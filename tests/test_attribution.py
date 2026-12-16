@@ -59,7 +59,7 @@ def test_a_learner_that_fails_before_agent_py_runs_is_the_sandboxs_fault():
     assert result["status"] == "sandbox_error" and "before agent.py ran" in result["error"], result
 
 
-def supervisor_run(env_server_code: str, oom=(0, 0)) -> dict:
+def supervisor_run(env_server_code: str, oom=(0, 0), startup_seconds=2.0, train_seconds=0.0) -> dict:
     """sandbox/supervisor.py's run_one with fake env server and learner processes: no Docker, no UID switch. The
     fake env server's stdout plays the event stream; `oom` is the container's OOM-kill counter before and after."""
     spec = importlib.util.spec_from_file_location("supervisor_under_test", ROOT / "sandbox" / "supervisor.py")
@@ -74,8 +74,8 @@ def supervisor_run(env_server_code: str, oom=(0, 0)) -> dict:
     counts = iter(oom)
     supervisor.spawn, supervisor.kill_uids, supervisor.oom_kills = spawn, lambda *uids: None, lambda: next(counts)
     run = {"name": "standard", "relabel": False, "budget": 10, "train_seed": 1, "eval_seeds": [1],
-           "train_seconds": 0, "eval_seconds": 1}  # the start-up deadline is train_seconds + 5 s
-    return supervisor.run_one({"source": "", "env": {"id": "CartPole-v1"}}, run)
+           "train_seconds": train_seconds, "eval_seconds": 1}
+    return supervisor.run_one({"source": "", "env": {"id": "CartPole-v1"}, "startup_seconds": startup_seconds}, run)
 
 
 def emitted(*events):
@@ -88,11 +88,29 @@ def test_a_run_that_never_starts_is_not_the_programs_timeout():
     assert out["status"] == "sandbox_error" and "did not start" in out["error"], out
 
 
+def test_a_slow_start_does_not_use_up_the_programs_training_time():
+    """Review 4, S3: the training deadline counted from process start, so 5.5 s of start-up left a 1 s budget with
+    0.5 s and an ordinary 0.7 s of training timed out. Training time now starts when agent.py is about to run."""
+    ok = {"event": "result", "status": "ok"}
+    out = supervisor_run("time.sleep(5.5)\n" + emitted({"event": "training_started"}) + "time.sleep(0.7)\n"
+                         + emitted({"event": "training_finished"}, ok), startup_seconds=8, train_seconds=1)
+    assert out["status"] == "ok", out
+    assert out["timing"]["startup"] >= 5.5 and 0.7 <= out["timing"]["train"] < 1, out["timing"]
+
+
+def test_the_training_limit_holds_from_the_moment_training_starts():
+    """The reverse direction: with the old 5 s allowance a program could train 2 s on a 1 s budget."""
+    ok = {"event": "result", "status": "ok"}
+    out = supervisor_run(emitted({"event": "training_started"}) + "time.sleep(2)\n"
+                         + emitted({"event": "training_finished"}, ok), train_seconds=1)
+    assert out["status"] == "timeout" and "train phase exceeded 1" in out["error"], out
+
+
 def test_an_oom_kill_before_agent_py_runs_is_not_the_programs_memory_limit():
     failed = {"event": "result", "status": "sandbox_error", "error": "the learner failed before agent.py ran"}
     assert supervisor_run(emitted(failed), oom=(0, 1))["status"] == "sandbox_error"
     exited = {"event": "result", "status": "learner_exit", "error": "gone"}
-    out = supervisor_run(emitted({"event": "training_started"}, exited), oom=(0, 1))
+    out = supervisor_run(emitted({"event": "training_started"}, exited), oom=(0, 1), train_seconds=1)
     assert out["status"] == "memory_limit", out  # after agent.py started, the kill is the program's
 
 
@@ -139,7 +157,7 @@ class Fixed:
 
 
 def ok(run, returns=None, steps=10):
-    return {"name": run.name, "relabel": run.relabel, "status": "ok", "error": None, "log": "",
+    return {"name": run.name, "relabel": run.relabel, "budget": run.budget, "status": "ok", "error": None, "log": "",
             "train": {"steps": steps, "episodes": 1, "seconds": 0.1, "curve": []},
             "eval": {"returns": [-13.0] * len(run.eval_seeds) if returns is None else returns,
                      "episodes": len(run.eval_seeds)}}

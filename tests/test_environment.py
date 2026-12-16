@@ -15,7 +15,7 @@ class Sandbox:
         self.calls += 1
         if self.infra:
             return JobResult("docker is down", [], 0.0, 0.0, None)
-        return JobResult(None, [{"name": r.name, "relabel": r.relabel, "status": "ok", "error": None,
+        return JobResult(None, [{"name": r.name, "relabel": r.relabel, "budget": r.budget, "status": "ok", "error": None,
                                  "train": {"steps": 5, "episodes": 1, "seconds": 0.1, "curve": []},
                                  "eval": {"returns": [-13.0] * len(r.eval_seeds), "episodes": len(r.eval_seeds)}}
                                 for r in runs], 0.0, 0.1, 0)
@@ -170,3 +170,27 @@ def test_runs_are_reported_by_name_whatever_order_the_sandbox_returns():
         standard = next(line for line in lines if line.startswith("standard labels"))
         relabeled = next(line for line in lines if line.startswith("relabeled labels"))
         assert "mean return -13.00" in standard and "mean return -17.00" in relabeled, text
+
+
+class LongInfra(Sandbox):
+    def run(self, source, env, runs, queue_timeout=0):
+        return JobResult("sandbox exited with 1 without a result: " + "x" * 1500, [], 0.0, 0.0, None)
+
+
+def test_the_model_reads_one_short_line_about_an_infrastructure_failure():
+    """Review 4, S3: a 1,500-character diagnostic in the tool result pushed a later turn over the context window, a
+    model 0 caused by infrastructure. The model now reads one short line; the full text stays in the data."""
+    e = RLBuilderEnvironment(TASKS, LongInfra(), max_tool_calls=4)
+    e.reset(task_id="b")
+    e.step(ToolCall(tool="write_file", arguments={"content": "x = 1\n"}))
+    out = e.step(ToolCall(tool="run_experiment"))
+    assert out.status == "infra_error" and len(out.text) < 300 and len(out.data["infra_error"]) > 1500
+
+
+def test_reset_records_which_lists_the_episode_uses_without_revealing_them():
+    """Review 4, M3: whether a seed was passed and which lists were used were not recorded."""
+    e = RLBuilderEnvironment(TASKS, Sandbox(), max_tool_calls=4)
+    default, seeded = e.reset(task_id="b").data, e.reset(task_id="b", seed=7).data
+    assert default["seed_given"] is False and seeded["seed_given"] is True
+    assert set(default["lists"]) == {"development", "hidden"} and default["lists"] != seeded["lists"]
+    assert all(len(v) == 12 for v in default["lists"].values())

@@ -138,18 +138,25 @@ def _first_number(cell: str) -> tuple[float, int] | None:
 
 
 def _close(claim: tuple[float, int], actual: float | None) -> bool:
-    return actual is not None and abs(claim[0] - actual) <= 10 ** -claim[1] + 1e-9
+    """Equal to the printed precision: within half a unit of the last printed digit, so "0" no longer passes for
+    0.67 (review 4, I6). A score may also be the environment's own display, which never rounds up to 1.000."""
+    from .environment import shown
+    if actual is None:
+        return False
+    tolerance = 0.5 * 10 ** -claim[1] + 1e-9
+    return abs(claim[0] - actual) <= tolerance or (claim[1] == 3 and abs(claim[0] - float(shown(actual))) <= 1e-9)
 
 
 def check_narrative(text: str, events: list[dict]) -> dict:
     """Check the result rows of a model-written report against the verified experiments, by version (review 3, I7).
 
     A table counts as a results table when its header names a score column and a standard or relabeled column. Each
-    row is matched by the version in its first cell, and its numbers are compared with that version's experiments
-    and submission, to the precision printed. Findings:
-    - a score or a pair of returns that matches none of the version's results; when it matches another version's,
+    row is matched by the version in its first cell; all its numbers must agree with one and the same experiment (or
+    the submission) of that version, to the precision printed. Findings:
+    - a score or a pair of returns that matches none of the version's results; when the row matches another version's,
       the finding names it (the model's version labels drifted);
     - the two return columns matching only when swapped;
+    - a score and returns that each exist for the version but come from different experiments;
     - a development score for a version that was never tested (a score of 0 is reported separately, as minor).
     Cells of failed runs (code errors, timeouts) are not compared, rows without a readable version are counted as
     unchecked, and prose is not checked.
@@ -202,18 +209,36 @@ def check_narrative(text: str, events: list[dict]) -> dict:
                 continue
             if not mine:
                 continue
-            if claim["score"] is not None and not any(_close(claim["score"], f["score"]) for f in mine):
-                findings.append({"version": v, "kind": "score matches none of this version's results",
-                                 "claimed": claim["score"][0], "actual": [round(f["score"], 4) for f in mine],
-                                 "matches_version": matching(claim["score"], None)})
-            s_, r_ = claim["standard"], claim["relabeled"]
+
+            def fits(f, swap=False, strict=False):
+                """Every printed cell of the row agrees with this one experiment. Cells of runs that failed are skipped
+                for the row's own version (a cell like "crash at line 26" is not a return), but a match with another
+                version needs every printed number to exist there."""
+                s_, r_ = (claim["relabeled"], claim["standard"]) if swap else (claim["standard"], claim["relabeled"])
+
+                def ok(c, actual):
+                    return c is None or (_close(c, actual) if actual is not None else not strict)
+                return (claim["score"] is None or _close(claim["score"], f["score"])) and ok(
+                    s_, f["standard"]["mean"]) and ok(r_, f["relabeled"]["mean"])
+            if any(fits(f) for f in mine):
+                continue
+            # review 4, I6: score and returns used to be matched separately, so a row could take its score from one
+            # experiment and its returns from another and still pass
+            pair = claim["standard"] is not None and claim["relabeled"] is not None
             comparable = [f for f in mine if f["standard"]["mean"] is not None and f["relabeled"]["mean"] is not None]
-            if s_ is not None and r_ is not None and comparable:
-                straight = any(_close(s_, f["standard"]["mean"]) and _close(r_, f["relabeled"]["mean"]) for f in comparable)
-                swapped = any(_close(s_, f["relabeled"]["mean"]) and _close(r_, f["standard"]["mean"]) for f in comparable)
-                if not straight:
-                    findings.append({"version": v, "kind": "standard and relabeled swapped" if swapped else
-                                     "returns match none of this version's results", "claimed": [s_[0], r_[0]],
-                                     "actual": [[f["standard"]["mean"], f["relabeled"]["mean"]] for f in comparable],
-                                     "matches_version": [] if swapped else matching(None, (s_, r_))})
+            others = sorted({version for version, theirs in by_version.items() if version != v
+                             for f in theirs if fits(f, strict=True)})
+            if pair and comparable and any(fits(f, swap=True) for f in mine):
+                kind = "standard and relabeled swapped"
+            elif claim["score"] is not None and not any(_close(claim["score"], f["score"]) for f in mine):
+                kind = "score matches none of this version's results"
+            elif pair and comparable and not any(_close(claim["standard"], f["standard"]["mean"])
+                                                 and _close(claim["relabeled"], f["relabeled"]["mean"]) for f in comparable):
+                kind = "returns match none of this version's results"
+            else:
+                kind = "score and returns come from different experiments"
+            findings.append({"version": v, "kind": kind,
+                             "claimed": [c[0] if c else None for c in (claim["score"], claim["standard"], claim["relabeled"])],
+                             "actual": [[round(f["score"], 4), f["standard"]["mean"], f["relabeled"]["mean"]] for f in mine],
+                             "matches_version": [] if kind == "standard and relabeled swapped" else others})
     return {"rows_checked": checked, "rows_unchecked": unchecked, "findings": findings}

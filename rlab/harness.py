@@ -47,7 +47,9 @@ def parse_arguments(raw: str | None) -> dict:
     arguments = json.loads(raw or "{}")
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be a JSON object")
-    json.dumps(arguments, ensure_ascii=False).encode()  # lone surrogates cannot cross the wire
+    # Lone surrogates cannot cross the wire, and NaN, Infinity or 1e400 (which parses as inf) are not JSON: a strict
+    # provider would reject the history and leave the episode unscored (review 4, S3). Both are format errors.
+    json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode()
     return arguments
 
 
@@ -93,6 +95,7 @@ async def run_episode(client, model, task_id: str, record, limits: Limits = Limi
         messages.extend([{"role": "system", "content": SYSTEM}, {"role": "user", "content": first["text"]}])
         record({"type": "start", "task_id": task_id, "episode_id": first["data"]["episode_id"], "model": model.label,
                 "model_config": model.config, "limits": limits.__dict__, "harness_version": HARNESS_VERSION,
+                "seed_given": first["data"].get("seed_given"), "lists": first["data"].get("lists"),
                 "system": SYSTEM, "prompt": first["text"], "tools": tools})
 
         turn = charged = 0
@@ -170,7 +173,7 @@ async def run_episode(client, model, task_id: str, record, limits: Limits = Limi
                         verdict = obs["data"].get("verdict") or {}
                         return finish(status="submitted", reward=step.reward, solved=bool(verdict.get("solved")),
                                       final={"version": obs["data"].get("version"), "sha256": obs["data"].get("sha256"),
-                                             "verdict": verdict})
+                                             "verdict": verdict, "learning_check": obs["data"].get("learning_check")})
                     return finish(status="no_submission", reward=0.0)
             if infra_this_turn:  # bounded: three infrastructure errors end the episode unscored
                 charged -= 1
