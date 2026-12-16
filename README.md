@@ -4,7 +4,7 @@ Can a language model write code that trains a controller, notice when training g
 
 RL Agent Builder gives a coding agent an editable Python file and a Gymnasium task. The agent can train, read the results, change the code and try again. At submission the environment retrains the program and scores it on held-out episodes. You get the submitted program, a trajectory and an experiment report.
 
-[Run the demo](#run-the-demo) · [Evaluation design](EVALUATION.md) · [Episode data](benchmarks/episodes.csv) · [Training code](cloud/train_lora.py)
+[Run the demo](#run-the-demo) · [Evaluation design](EVALUATION.md) · [What changed after testing](EVALUATION.md#what-changed-after-testing) · [Episode data](benchmarks/episodes.csv) · [Training code](cloud/train_lora.py)
 
 ## Run the demo
 

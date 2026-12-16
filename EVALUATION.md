@@ -17,6 +17,33 @@ For each mapping the score is `clip((mean_return - floor) / (solved - floor), 0,
 
 A program implements `train(env, budget, seed)` and returns a controller with `act(obs)`. The trusted process owns Gymnasium and measures returns. A separate process runs the submitted Python. Inspect [a reference learner](tasks/references/taxi_dyna_q.py) and [the sandbox](sandbox/) for the contract. The generated narrative has no vote in scoring.
 
+## What changed after testing
+
+**Who counts a training step?** A counter on a Python wrapper only sees calls through that wrapper. Code with direct access to Gymnasium could create a second simulator. I kept the simulator in a separate process inside the container. Every step now costs a round trip, but the trusted process decides when to stop and measures the return. In the [sandbox tests](tests/test_sandbox.py), the learner requests step 301 under a limit of 300. Another learner prints a return of 999. The first gets no extra transition and the second cannot set the score through its log.
+
+**Could a fixed controller pass?** The [CartPole example](demo/hardcoded_cartpole.py) assumes which way action zero moves the cart. Reversing the labels exposes that assumption. A [CliffWalking program](demo/probe_cliffwalking.py) probes the controls and can still pass both runs. I kept the lower score to measure performance under both mappings. A separate short training run flags cases worth inspecting. An efficient learner could also pass that check with very little training.
+
+**Could the task itself prevent a pass?** On Taxi, a list of starting states can make the target unreachable even for an optimal policy. The [task tests](tests/test_tasks.py) include a list where the best possible mean is 6.97 against a target of 7. The server must reject that list. Checking the best possible return works where we know the transition model. A reference learner failing on another task leaves the question open.
+
+**What happens when the runner fails?** Retrying a completed job after a read error gives the model an extra chance. The [batch tests](tests/test_batch.py) distinguish an interrupted attempt from a record that cannot be read. A damaged record calls for inspection. A valid end event can restore a missing result. [Regrading](rlab/regrade.py) can then test another threshold on saved returns without paying for another model run. It cannot test how the model would respond to different feedback.
+
+**Would I switch to the tuned model?** I kept the base model. The [historical comparison](README.md#recorded-results) shows why. Across the same 42 task and sample pairs, the tuned model solved four cases that the base model missed and lost three that the base solved. Both submitted 13 times. The change in mean reward was too uncertain to justify switching. I would next compare training on complete solutions with training on small corrections to the same failures, and hold out entire families of fixes.
+
+You can check the paired outcomes from the repository root with Python alone. The two digits give the base and tuned solve flags in that order.
+
+```sh
+python3 - <<'PY'
+import csv
+from collections import Counter
+
+with open("benchmarks/episodes.csv", newline="") as stream:
+    rows = {(r["batch"], r["task_id"], r["sample"]): r["solved"]
+            for r in csv.DictReader(stream)}
+print(Counter(base + rows["E5", task, sample]
+              for (batch, task, sample), base in rows.items() if batch == "E4"))
+PY
+```
+
 ## What the score misses
 
 - A fixed policy can interact with the environment once and discard the result. Some controllers can infer the action mapping during evaluation. The [probing CliffWalking route](demo/probe_cliffwalking.py) plays a fixed opening, reads which state it reached and follows a hand-written path that solves both mappings. Even full reward on both runs cannot prove learning. The [fixed CartPole policy](demo/hardcoded_cartpole.py) is a negative control that fails the remapped run.
