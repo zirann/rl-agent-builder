@@ -53,8 +53,8 @@ def experiment_verdict(messages, i):
     m = messages[i]
     if m["role"] != "tool":
         return None
-    call = next((c for a in messages[:i] if a["role"] == "assistant" for c in (a.get("tool_calls") or [])
-                 if c.get("id") == m.get("tool_call_id")), None)
+    call = next((c for a in reversed(messages[:i]) if a["role"] == "assistant" for c in (a.get("tool_calls") or [])
+                 if c.get("id") == m.get("tool_call_id")), None)  # the nearest earlier call: ids can repeat (Codex)
     if call is None or call["function"]["name"] != "run_experiment":
         return None
     found = VERDICT.findall(str(m.get("content", "")).split("\nOutput of the standard run", 1)[0])

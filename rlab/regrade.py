@@ -16,6 +16,7 @@ input, the same idea as Harbor's regrade of a trial's artifacts with a new verif
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -109,7 +110,7 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
         return {**row, "error": f"stored results do not match the task: {exc}", "same": False}
     # What no scoring rule changes must agree between the stored results and the recorded verdict: each run's
     # status, training steps and mean return (Codex, fifth public review: returns edited under an unchanged verdict).
-    if not isinstance(recorded.get("runs"), list) or facts(recorded) != facts(verdict):
+    if not isinstance(recorded.get("runs"), list) or facts(recorded, recorded) != facts(verdict, recorded):
         return {**row, "error": "the submit event's results and its verdict disagree", "same": False}
     # The batch's record must equal the submit event it came from: score, program digest and the full verdict, none of
     # them filled in from the event being checked (Codex, second, fourth and fifth public reviews). Only the submit
@@ -124,11 +125,44 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
 
 
-def facts(verdict: dict) -> list:
-    """The parts of a verdict that no scoring rule changes: per run, its name, status, training steps and mean return
-    (rounded to 9 digits, as stored)."""
+SCORED_STATUSES = ("submitted", "no_submission")
+
+
+def check_result(attempt, result) -> None:
+    """Raise ValueError unless the outcome a batch adopted is well formed: result.json, when present, is the copy of the
+    trace's last event (the end event, written first), and its status is a known one that agrees with `scored`. An
+    emptied result.json or an edited end event is an error, not a skipped job (Codex, sixth public review)."""
+    from pathlib import Path
+
+    from .runs import UNSCORED
+    if (Path(attempt) / "result.json").exists():
+        lines = [line for line in (Path(attempt) / "trace.jsonl").read_text().splitlines() if line.strip()]
+        if not lines or json.loads(lines[-1]) != result:
+            raise ValueError("result.json is not the trace's end event")
+    if result is None:  # no outcome: killed mid-write is normal, but a trace of well-formed non-events is not
+        try:
+            events = [json.loads(line) for line in (Path(attempt) / "trace.jsonl").read_text().splitlines() if line.strip()]
+        except (OSError, ValueError):
+            return
+        if not all(isinstance(e, dict) for e in events):
+            raise ValueError("the trace holds a line that is not an event")
+        return
+    if not isinstance(result, dict) or result.get("type") != "end":
+        raise ValueError("not an end event")
+    status, scored = result.get("status"), result.get("scored")
+    if status not in SCORED_STATUSES + UNSCORED or scored is not (status in SCORED_STATUSES):
+        raise ValueError(f"status {status!r} with scored {scored!r}")
+
+
+def facts(verdict: dict, recorded: dict) -> list:
+    """The parts of a verdict that no scoring rule changes: per run, its name, status, training steps, mean return and,
+    where the recorded run has one, the half-width of its interval. Returns edited so that their mean stays put still
+    change the spread; an edit that keeps both is not detected, since a verdict does not store each return. Records
+    from before candidate 5, and X5's arms that hid the interval, store none and are checked on the mean alone."""
+    shown = [r.get("interval") is not None for r in recorded.get("runs", [])]
     return [(r.get("name"), r.get("status"), r.get("train_steps"),
-             None if r.get("mean_return") is None else round(float(r["mean_return"]), 9)) for r in verdict.get("runs", [])]
+             None if r.get("mean_return") is None else round(float(r["mean_return"]), 9),
+             r.get("interval") if k < len(shown) and shown[k] else None) for k, r in enumerate(verdict.get("runs", []))]
 
 
 def rescore_batch(batch_dir, tasks) -> dict:
@@ -146,11 +180,10 @@ def rescore_batch(batch_dir, tasks) -> dict:
     for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
         try:
             n, result = latest_attempt(job)
-            if result is None and (job / f"attempt-{n}" / "result.json").exists() or not isinstance(result, (dict, type(None))):
-                raise ValueError("not a result object")  # e.g. a result.json holding null or a list
-        except (OSError, ValueError) as exc:  # a damaged result.json fails this job, not the whole regrade (Codex)
+            check_result(job / f"attempt-{n}", result)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:  # fails this job, not the regrade (Codex)
             rows.append({"attempt": str(job), "task": job.name.rpartition("__s")[0], "same": False,
-                         "error": f"unreadable result: {type(exc).__name__}"})
+                         "error": f"invalid result: {exc}"[:200]})
             continue
         if result is None:
             skipped["unfinished"] += 1

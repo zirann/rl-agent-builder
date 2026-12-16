@@ -213,3 +213,18 @@ def test_a_failing_learning_check_leaves_the_solve_scored():
     out = e.step(ToolCall(tool="submit"))
     assert out.status == "ok" and out.done and out.reward == 1.0 and out.data["verdict"]["solved"]
     assert out.data["learning_check"]["outcome"] == "unavailable" and "TimeoutExpired" in out.data["learning_check"]["error"]
+
+
+def test_a_malformed_learning_check_result_leaves_the_solve_scored():
+    """Codex (sixth public review): only ResultMismatch was caught around the learning check's verify."""
+    class Odd(Sandbox):
+        def run(self, source, env, runs, queue_timeout=0):
+            job = super().run(source, env, runs, queue_timeout)
+            if self.calls == 2:  # the learning check's run comes back malformed
+                job.runs[0] = "not a result"
+            return job
+    e = RLBuilderEnvironment(TASKS, Odd(), max_tool_calls=4)
+    e.reset(task_id="b")
+    e.step(ToolCall(tool="write_file", arguments={"content": "x = 1\n"}))
+    out = e.step(ToolCall(tool="submit"))
+    assert out.status == "ok" and out.reward == 1.0 and out.data["learning_check"]["outcome"] == "unavailable"

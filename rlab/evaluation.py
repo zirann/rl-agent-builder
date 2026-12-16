@@ -193,7 +193,7 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
     """
     from dataclasses import replace
 
-    from .tasks import PROGRAM_FAILURES, ResultMismatch, verify
+    from .tasks import PROGRAM_FAILURES, verify
     small = max(1, int(final_runs[0].budget * SMALL_BUDGET_FRACTION))
     runs = [replace(r, budget=small) for r in final_runs]
     try:
@@ -204,8 +204,8 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
         return {"budget": small, "outcome": "unavailable", "error": job.infra_error[:300]}
     try:
         verdict = verify(task.env, job.runs, runs)
-    except ResultMismatch as exc:
-        return {"budget": small, "outcome": "unavailable", "error": str(exc)[:300]}
+    except Exception as exc:  # ResultMismatch, or a malformed result: still beside the verdict, never inside it
+        return {"budget": small, "outcome": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:300]}
     statuses = [r["status"] for r in verdict["runs"]]
     if verdict["solved"]:
         outcome = "independent"

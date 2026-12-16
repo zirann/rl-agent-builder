@@ -45,6 +45,14 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
     return path
 
 
+def rewrite_end(attempt, drop=(), **changes):
+    """Edit the end event in both places it is stored, the trace's last line and result.json, consistently."""
+    lines = (attempt / "trace.jsonl").read_text().splitlines()
+    end = {k: v for k, v in {**json.loads(lines[-1]), **changes}.items() if k not in drop}
+    (attempt / "trace.jsonl").write_text("\n".join(lines[:-1] + [json.dumps(end)]) + "\n")
+    (attempt / "result.json").write_text(json.dumps(end))
+
+
 def stricter_cliffwalking(monkeypatch):
     spec = envs.ENVS["CliffWalking-v1"]
     monkeypatch.setitem(envs.ENVS, "CliffWalking-v1", dataclasses.replace(spec, solved=-12.0))
@@ -103,9 +111,7 @@ def test_a_record_that_lost_or_changed_a_run_is_refused(tmp_path):
 
 
 def test_the_batch_result_must_agree_with_the_submit_event(tmp_path):
-    attempt = stored_attempt(tmp_path)
-    (attempt / "result.json").write_text(json.dumps({"status": "submitted", "scored": True, "reward": 0.2,
-                                                     "solved": False, "task_id": "cliffwalking-build"}))
+    rewrite_end(stored_attempt(tmp_path), reward=0.2, solved=False)
     row = rescore_batch(tmp_path, load_tasks())["rows"][0]
     assert not row["same"] and "differs" in row["error"]
 
@@ -155,7 +161,7 @@ def test_errors_are_not_counted_as_changes_and_a_damaged_result_does_not_stop_th
     (damaged / "result.json").write_text('{"status": "subm')
     swapped = stored_attempt(tmp_path, sample=2)
     end = json.loads((swapped / "result.json").read_text())
-    (swapped / "result.json").write_text(json.dumps({**end, "final": {"sha256": "another-program"}}))
+    rewrite_end(swapped, final={**end["final"], "sha256": "another-program"})
     (stored_attempt(tmp_path, sample=3) / "result.json").write_text("[]")  # valid JSON, not a result (fourth review)
     with pytest.raises(SystemExit) as done:
         main(["regrade", str(tmp_path)])
@@ -187,17 +193,14 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
     assert [r["same"] for r in rescore_batch(tmp_path, tasks)["rows"]] == [True, True]
     first, second = paths[0].read_text(), paths[1].read_text()
     paths[0].write_text(second)
-    paths[1].write_text(first)
-    assert all(not r["same"] and "differs" in r["error"] for r in rescore_batch(tmp_path, tasks)["rows"])
+    paths[1].write_text(first)  # result.json stays: it no longer equals its trace's end event
+    assert all(not r["same"] and "end event" in r["error"] for r in rescore_batch(tmp_path, tasks)["rows"])
 
 
 def test_a_record_cannot_borrow_what_it_lacks_from_the_event_it_is_checked_against(tmp_path):
     """Codex (fifth public review): a result.json without its final record took the digest and verdict from the
     submit event being checked, so a trace swapped with another sample's still matched."""
-    attempt = stored_attempt(tmp_path)
-    end = json.loads((attempt / "result.json").read_text())
-    del end["final"]
-    (attempt / "result.json").write_text(json.dumps(end))
+    rewrite_end(stored_attempt(tmp_path), drop=("final",))
     row = rescore_batch(tmp_path, load_tasks())["rows"][0]
     assert not row["same"] and "differs" in row["error"]
 
@@ -226,3 +229,33 @@ def test_malformed_fields_fail_their_job_only(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert (out["submissions"], out["changed"], out["errors"], done.value.code) == (3, 0, 2, 1)
     assert out["not_rescored"] == {}
+
+
+def test_an_emptied_or_edited_result_is_an_error_not_a_skipped_job(tmp_path, capsys):
+    """Codex (sixth public review): an emptied result.json, or one without its status, was counted as unscored and the
+    submission silently dropped; an end event edited in the trace was ignored while result.json existed; a trace whose
+    last line is the JSON value null stopped the whole regrade."""
+    stored_attempt(tmp_path, sample=0)
+    (stored_attempt(tmp_path, sample=1) / "result.json").write_text("{}")
+    edited = stored_attempt(tmp_path, sample=2)
+    lines = (edited / "trace.jsonl").read_text().splitlines()
+    end = json.loads(lines[-1])
+    (edited / "trace.jsonl").write_text("\n".join(lines[:-1] + [json.dumps({**end, "reward": 0.0})]) + "\n")
+    killed = stored_attempt(tmp_path, sample=3, ended=False)
+    (killed / "trace.jsonl").write_text((killed / "trace.jsonl").read_text() + "null\n")
+    with pytest.raises(SystemExit) as done:
+        main(["regrade", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert (out["submissions"], out["changed"], out["errors"], done.value.code) == (4, 0, 3, 1), out
+    assert out["not_rescored"] == {}
+
+
+def test_returns_edited_to_keep_their_mean_are_refused(tmp_path):
+    """Codex (sixth public review): -13, -13 edited to -12, -14 keeps the mean; the recorded interval changes."""
+    runs = full_runs()
+    for r in runs:
+        n = len(r["eval"]["returns"])
+        r["eval"]["returns"] = [-12.0, -14.0] * (n // 2) + [-13.0] * (n % 2)
+    stored_attempt(tmp_path, runs=runs)
+    row = rescore_batch(tmp_path, load_tasks())["rows"][0]
+    assert not row["same"] and "disagree" in row["error"]

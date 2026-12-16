@@ -116,3 +116,19 @@ def test_a_fractional_epoch_that_gives_no_item_is_refused_before_the_model_loads
         t.training_items(1, None, 8, 0.5)
     source = (ROOT / "cloud" / "train_lora.py").read_text()
     assert source.index("n_items = training_items(") < source.index("AutoModelForImageTextToText.from_pretrained")
+
+
+def test_a_repeated_call_id_is_matched_to_the_nearest_call():
+    """Codex (sixth public review): the first call with an id was taken, so a reused id tied a later run_experiment
+    result to an earlier read_file."""
+    t = trainer()
+    verdict = "Experiment 1 on agent.py version 1 (training budget 100 steps; development episodes):\n"
+    messages = [{"role": "user", "content": "task"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "same", "function": {"name": "read_file",
+                                                                                               "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "same", "content": "source"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "same", "function": {"name": "run_experiment",
+                                                                                               "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "same",
+                 "content": verdict + "Score: 1.00 (lower of the two runs). Solved: yes (needs)"}]
+    assert t.experiment_verdict(messages, 4) == "yes" and t.experiment_verdict(messages, 2) is None

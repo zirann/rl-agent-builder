@@ -124,6 +124,8 @@ def attempt_result(attempt: Path) -> dict | None:
         events = [json.loads(line) for line in (attempt / "trace.jsonl").read_text().splitlines() if line.strip()]
     except (OSError, ValueError):
         return None
+    if not all(isinstance(e, dict) for e in events):  # e.g. a last line holding null (Codex, sixth public review)
+        return None
     end = events[-1] if events and events[-1].get("type") == "end" else None  # the attempt's last word, nothing after
     task_id = attempt.parent.name.rpartition("__s")[0]
     if end is None or "scored" not in end or end.get("task_id") != task_id:
