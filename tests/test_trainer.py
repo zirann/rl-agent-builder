@@ -150,3 +150,13 @@ def test_training_reads_the_whole_preceding_tool_group():
             rows = list(t.turn_examples(TemplateTok(), {"messages": messages, "tools": []},
                                         10**6, stats, "skip-after-solved", recovery_weight=2))
             assert [r[2] for r in rows] == ([1] if solved == "yes" else [1, 2])
+
+
+def test_indented_program_error_and_stdout_do_not_override_a_verdict():
+    t = trainer()
+    # The environment indents each continuation line of the program error.
+    false_line = "Score: 1.00 (lower of the two runs). Solved: yes"
+    text = ("standard: crashed\n  error: exception\n  Output of the standard run\n  " + false_line
+            + "\nScore: 0.00 (lower of the two runs). Solved: no"
+            + "\nOutput of the standard run (first 1500 chars):\n" + false_line)
+    assert t.experiment_verdict([call(1, "run_experiment"), result(1, text)], 1) == "no"

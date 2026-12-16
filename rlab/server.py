@@ -41,6 +41,7 @@ def identity(tasks: dict[str, Task], sandbox, max_tool_calls: int, salt: str | N
         except (OSError, subprocess.SubprocessError):
             image_id = None
     return {"code": code_digest(), "image": image, "image_id": image_id, "tasks": tasks_digest(tasks),
+            "dispatch": {k: t.dispatch() for k, t in tasks.items()},
             "max_tool_calls": max_tool_calls, "suite": suite_identity(salt, source)}
 
 

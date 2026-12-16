@@ -95,6 +95,7 @@ async def run_episode(client, model, task_id: str, record, limits: Limits = Limi
         messages.extend([{"role": "system", "content": SYSTEM}, {"role": "user", "content": first["text"]}])
         record({"type": "start", "task_id": task_id, "episode_id": first["data"]["episode_id"], "model": model.label,
                 "model_config": model.config, "limits": limits.__dict__, "harness_version": HARNESS_VERSION,
+                "dispatch": first["data"].get("dispatch"),
                 "seed_given": first["data"].get("seed_given"), "lists": first["data"].get("lists"),
                 "system": SYSTEM, "prompt": first["text"], "tools": tools})
 

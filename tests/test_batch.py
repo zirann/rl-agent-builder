@@ -22,6 +22,11 @@ from rlab.tasks import Task
 TASKS = {f"t{i}": Task(f"t{i}", "CliffWalking-v1", "build", "test") for i in range(4)}
 
 
+def start_event(key):
+    return {"type": "start", "task_id": key, "dispatch": TASKS[key].dispatch(), "limits": Limits().__dict__,
+            "model": "good", "model_config": solver().config}
+
+
 class FakeSandbox:
     """'GOOD' in the source solves the task; anything else crashes."""
     slots = 2
@@ -79,7 +84,7 @@ def test_resume_skips_finished_jobs_and_keeps_partial_attempts(tmp_path):
     assert [r["solved"] for r in first] == [True, True]
     crashed = tmp_path / "t2__s0" / "attempt-1"  # simulate a process killed mid-episode
     crashed.mkdir(parents=True)
-    (crashed / "trace.jsonl").write_text('{"type": "start", "task_id": "t2"}\n')
+    (crashed / "trace.jsonl").write_text(json.dumps(start_event("t2")) + "\n")
     calls = []
     results = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0), ("t1", 0), ("t2", 0)])
     assert len(calls) == 1 and all(r["solved"] for r in results)
@@ -474,7 +479,7 @@ def test_interrupted_attempts_are_rerun_a_bounded_number_of_times(tmp_path):
     job = tmp_path / "t0__s0"
     for n in (1, 2, 3):
         (job / f"attempt-{n}").mkdir(parents=True)
-        (job / f"attempt-{n}" / "trace.jsonl").write_text('{"type": "start", "task_id": "t0"}\n')
+        (job / f"attempt-{n}" / "trace.jsonl").write_text(json.dumps(start_event("t0")) + "\n")
     calls = []
     result, = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0)], timeout=20)
     assert calls == [] and result["status"] == "harness_error" and "interrupted" in result["error"]
@@ -570,7 +575,7 @@ def test_an_end_event_followed_by_more_events_is_not_an_outcome(tmp_path):
     attempt = tmp_path / "t0__s0" / "attempt-1"
     attempt.mkdir(parents=True)
     end = {"type": "end", "task_id": "t0", "status": "no_submission", "scored": True, "reward": 0.0, "solved": False}
-    events = [{"type": "start", "task_id": "t0"}, end]
+    events = [start_event("t0"), end]
     (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     assert attempt_result(attempt) == end
     (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [{"type": "start", "task_id": "t0"}]))
@@ -689,10 +694,10 @@ def test_resume_metrics_and_regrade_refuse_the_same_bad_record(tmp_path, case):
 
 @pytest.mark.parametrize("events", [
     [{"type": "start", "task_id": "t1"}],
-    [{"type": "start", "task_id": "t0"}, {"type": "made_up"}],
-    [{"type": "start", "task_id": "t0"}, {"type": "model"}, {"type": "start", "task_id": "t0"}],
+    [start_event("t0"), {"type": "made_up"}],
+    [start_event("t0"), {"type": "model"}, {"type": "start", "task_id": "t0"}],
     [{"type": "tool"}, {"type": "start", "task_id": "t0"}],
-    [{"type": "start", "task_id": "t0"}, {"type": "transcript"}, {"type": "model"}],
+    [start_event("t0"), {"type": "transcript"}, {"type": "model"}],
 ])
 def test_a_foreign_or_impossible_prefix_cannot_trigger_a_retry(tmp_path, events):
     from rlab.regrade import rescore_batch
@@ -722,3 +727,52 @@ def test_new_records_bind_sample_and_superseded_damage_is_reported(tmp_path):
     (d / "trace.jsonl").write_text('{"type":"st')
     row, = collect(tmp_path)
     assert row["solved"] and row["unreadable_prior_attempts"] == [1]
+
+
+@pytest.mark.parametrize("damage", ["budget", "episodes", "prefix", "tool_name", "other_model"])
+def test_job_is_bound_to_its_dispatch_and_model_calls(tmp_path, damage):
+    from rlab.regrade import rescore_batch
+    jobs, identity = [("t0", 0)], {"model_config": solver().config}
+    batch(tmp_path, solver, jobs, identity=identity)
+    d = tmp_path / "t0__s0" / "attempt-1"
+    trace = d / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    submit = next(e for e in events if e.get("name") == "submit")
+    if damage == "prefix":
+        events = [events[0], {"type": "model"}, {"type": "tool"}]
+        (d / "result.json").unlink()
+    elif damage == "tool_name":
+        events[1]["tool_calls"][0]["name"] = "read_file"
+    elif damage == "other_model":
+        other = tmp_path / "other"
+        def make():
+            return Scripted([("change", "write_file", {"content": "# GOOD 2"}), ("finish", "submit", {})],
+                            label=solver().label)
+        batch(other, make, jobs, identity={"model_config": make().config})
+        src = other / "t0__s0" / "attempt-1"
+        events = list(map(json.loads, (src / "trace.jsonl").read_text().splitlines()))
+        (d / "result.json").write_bytes((src / "result.json").read_bytes())
+    else:
+        for run in submit["data"]["runs"]:
+            if damage == "budget":
+                run["budget"] += 5000
+            else:
+                run["eval"]["episodes"] *= 2
+                run["eval"]["returns"] *= 2
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = []
+    outcome, = batch(tmp_path, lambda: calls.append(1) or solver(), jobs, identity=identity)
+    assert not calls and outcome["status"] == "record_error"
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+    assert "error" in rescore_batch(tmp_path, TASKS)["rows"][0]
+
+
+@pytest.mark.parametrize("kwargs", [{"task": ["missing"]}, {"samples": 0}, {"concurrency": 0}, {"retries": -1}])
+def test_bad_selection_fails_before_creating_the_client(kwargs):
+    from argparse import Namespace
+    from rlab.cli import cmd_batch
+    from rlab.tasks import DEFAULT_TASKS
+    opts = dict(tasks=DEFAULT_TASKS, split=None, task=None, samples=1, concurrency=1, retries=1)
+    with pytest.raises(SystemExit, match="batch"):
+        cmd_batch(Namespace(**{**opts, **kwargs}))

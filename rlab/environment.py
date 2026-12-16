@@ -191,6 +191,7 @@ class RLBuilderEnvironment(Environment):
                               remaining_tool_calls=self.max_tool_calls,
                               data={"task_id": self.task.id, "env_id": self.task.env_id, "kind": self.task.kind,
                                     "split": self.task.split, "tools": TOOLS, "episode_id": self.episode_id,
+                                    "dispatch": self.task.dispatch(),
                                     "seed_given": episode_seed is not None, "lists": lists})
 
     @property

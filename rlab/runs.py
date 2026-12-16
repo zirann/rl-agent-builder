@@ -12,13 +12,14 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.request
 from pathlib import Path
 
 from openenv.core.generic_client import GenericEnvClient
 
-from .harness import Limits, run_episode
+from .harness import Limits, parse_arguments, run_episode
 from .report import load, narrative, render
 from .tasks import run_facts
 
@@ -118,57 +119,131 @@ def _same(a, b) -> bool:
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
-def _check_events(events, task_id, sample):
-    """A cut-off trace may end early, but it must still belong to this job and follow the harness order."""
-    previous = None
-    done = False
+def _dispatch(start, batch, task_id):
+    """Compare an episode's configuration with its batch, including the frozen script digest."""
+    if start.get("started") is False:  # client creation failed before reset
+        return None
+    if (not isinstance(start["model"], str) or not isinstance(start["model_config"], dict)
+            or type(start["limits"]["max_calls_per_turn"]) is not int):
+        raise ValueError("invalid start record")
+    try:
+        raw = (batch / "batch.json").read_text()
+    except FileNotFoundError:  # older and programmatic runs without a manifest
+        raw = None
+    if raw is not None:
+        config = json.loads(raw)["config"]
+        client = config["client"]
+        for key, field in (("model_config", "model_config"), ("harness", "harness_version")):
+            if key in client and not _same(client[key], start[field]):
+                raise ValueError(f"episode {field} differs from batch")
+        if not _same(config["limits"], start["limits"]):
+            raise ValueError("episode limits differ from batch")
+        if "dispatch" in config["server"] and not _same(config["server"]["dispatch"][task_id], start["dispatch"]):
+            raise ValueError("task dispatch differs from batch")
+    if "dispatch" in start:
+        spec = start["dispatch"]
+        if (not isinstance(spec, dict) or type(spec["budget"]) is not int or type(spec["episodes"]) is not int
+                or min(spec["budget"], spec["episodes"]) < 1 or "starter" not in spec):
+            raise ValueError("invalid task dispatch")
+        return spec
+    # Before structured dispatches, these two quantities were recorded in the harness prompt.
+    if "prompt" in start:
+        budget = re.search(r"budget. = (\d+) calls", start["prompt"])
+        count = re.search(r"policy plays (\d+) unseen", start["prompt"])
+        if budget and count:
+            return {"budget": int(budget[1]), "episodes": int(count[1])}
+        raise ValueError("cannot determine historical dispatch")
+    raise ValueError("no task dispatch")
+
+
+def _check_events(events, task_id, sample, batch):
+    """Check even a cut-off trace before authorizing a retry. Only the last turn can be incomplete."""
+    previous, spec = None, None
+    turn, calls, done = 0, [], False
     for event in events:
         kind = event["type"]
-        if event.get("task_id", task_id) != task_id or (kind == "start" and "task_id" not in event):
+        if event.get("task_id", task_id) != task_id:
             raise ValueError("the trace's task is not the job's")
         if "sample" in event and (type(event["sample"]) is not int or str(event["sample"]) != sample):
             raise ValueError("wrong sample in trace")
         if kind == "end":
-            return
-        if done and kind != "transcript":
-            raise ValueError("event after terminal tool")
-        if ("scored" in event or "final" in event or kind not in
-                ("start", "model", "tool", "provider_error", "context_limit", "harness_error", "transcript")
+            if calls and event.get("status") != "harness_error":
+                raise ValueError("outcome before tool results")
+            break
+        if ("scored" in event or "final" in event
                 or (previous is None and kind not in ("start", "harness_error"))
                 or (previous is not None and kind == "start")
-                or (kind == "tool" and previous not in ("model", "tool"))
-                or (previous in ("provider_error", "context_limit", "harness_error") and kind != "transcript")
+                or ((done or previous in ("provider_error", "context_limit", "harness_error")) and kind != "transcript")
                 or previous == "transcript"):
             raise ValueError(f"invalid trace event {kind} after {previous}")
-        if kind == "tool":
+        if kind == "start":
+            if "task_id" not in event:
+                raise ValueError("missing task identifier")
+            spec = _dispatch(event, batch, task_id)
+        elif kind == "model":
+            turn += 1
+            if (calls or done or not spec or type(event["turn"]) is not int or event["turn"] != turn
+                    or not isinstance(event["tool_calls"], list) or not isinstance(event["usage"], dict)):
+                raise ValueError("invalid model turn or missing tool result")
+            calls = event["tool_calls"]
+            for call in calls:
+                if not isinstance(call["name"], str) or "arguments" not in call or not isinstance(call["id"], str):
+                    raise ValueError("invalid model call")
+            limit = events[0]["limits"]["max_calls_per_turn"]
+            calls = [] if event["finish_reason"] in ("length", "content_filter") else calls[:limit]
+        elif kind == "tool":
+            if (not calls or type(event["turn"]) is not int or event["turn"] != turn
+                    or not isinstance(event["text"], str) or not isinstance(event["status"], str)):
+                raise ValueError("tool without a corresponding model call")
+            call, *calls = calls
+            try:
+                arguments = parse_arguments(call["arguments"])
+            except Exception:
+                if event["status"] != "bad_arguments":
+                    raise ValueError("malformed call was executed")
+                arguments = call["arguments"]
+            else:
+                if event["status"] == "bad_arguments" or type(event["done"]) is not bool or "data" not in event:
+                    raise ValueError("invalid tool result")
+            if call["name"] != event["name"] or not _same(arguments, event["arguments"]):
+                raise ValueError("tool differs from call")
             done = event.get("done") is True
+            if done:
+                calls = []
+        elif kind == "transcript":
+            if ((calls and previous != "harness_error") or not isinstance(event["messages"], list)
+                    or not isinstance(event["tools"], list)):
+                raise ValueError("incomplete transcript")
+        elif kind in ("harness_error", "provider_error", "context_limit"):
+            if not isinstance(event["error"], str) or (kind != "harness_error"
+                                                       and (calls or event["turn"] != turn + 1)):
+                raise ValueError("invalid failure event")
+        else:
+            raise ValueError("unknown event")
         previous = kind
+    return spec
 
 
-def _check_runs(runs, recorded):
+def _check_runs(runs, recorded, spec):
     """Check the shared facts before any reader can reuse a score. Old trials sometimes hid intervals."""
     by_name = {r["name"]: r for r in runs}
     if len(runs) != 2 or set(by_name) != {"standard", "relabeled"} or len(recorded) != 2:
         raise ValueError("expected both evaluation runs")
-    if runs[0]["budget"] != runs[1]["budget"]:
-        raise ValueError("evaluation budgets disagree")
-    counts = set()
     for name, saved in zip(("standard", "relabeled"), recorded):
         result = by_name[name]
         if result.get("relabel") is not (name == "relabeled"):
             raise ValueError("incorrect action labeling")
         observed = run_facts(result)
-        if observed["status"] == "ok":
-            counts.add(result["eval"]["episodes"])
+        if result["budget"] != spec["budget"] or (observed["status"] == "ok"
+                                                and result["eval"]["episodes"] != spec["episodes"]):
+            raise ValueError("stored runs do not match the task dispatch")
         if saved.get("interval") is None:
             observed.pop("interval")
         if not _same(observed, {k: saved[k] for k in observed}):
             raise ValueError("the submit event's results and its verdict disagree")
-    if len(counts) > 1:
-        raise ValueError("evaluation episode counts disagree")
 
 
-def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | None:
+def _validate_terminal(events: list[dict], end: dict, task_id: str, spec) -> dict | None:
     """Check the stored outcome against its own events before deciding to reuse, skip or rescore it."""
     status, reward, solved = end.get("status"), end.get("reward"), end.get("solved")
     scored = status in ("submitted", "no_submission")
@@ -177,7 +252,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
     if end.get("task_id") != task_id:
         raise ValueError("the trace's task is not the job's")
     start = events[0] if events[0]["type"] == "start" else None
-    if scored and not start:
+    if scored and (not start or not spec):
         raise ValueError("missing start")
     if start and start.get("sample") != end.get("sample"):
         raise ValueError("sample differs between start and end")
@@ -189,6 +264,12 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
     if status == "infra_error" and not any(e["type"] == "tool" and e.get("status") == status for e in events):
         raise ValueError("missing infrastructure failure")
     tools = [e for e in events if e["type"] == "tool" and e.get("status") == "ok"]
+    if scored:
+        counts = {"tool_calls": sum(e["type"] == "tool" and e["status"] != "bad_arguments" for e in events),
+                  "writes": sum(e["name"] == "write_file" for e in tools),
+                  "experiments": sum(e["name"] == "run_experiment" for e in tools)}
+        if any(k in end and not _same(end[k], v) for k, v in counts.items()):
+            raise ValueError("recorded tool counts differ from trace")
     submits = [e for e in tools if e.get("name") == "submit"]
     if len(submits) != int(status == "submitted"):
         raise ValueError("terminal status differs from the successful submit count")
@@ -211,7 +292,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
         raise ValueError("the batch's result differs from the submit event")
     writes = [e for e in tools if e["name"] == "write_file"]
     if data == {"end_reason": "submitted", "verdict": None}:  # empty agent.py, no evaluation
-        if (writes or reward != 0 or solved or final.get("verdict") != {}
+        if (writes or spec.get("starter") or reward != 0 or solved or final.get("verdict") != {}
                 or any(final.get(k) is not None for k in ("version", "sha256", "learning_check"))):
             raise ValueError("invalid empty submission")
         return data
@@ -221,7 +302,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
             or not _same(reward, verdict.get("reward")) or verdict.get("solved") is not solved
             or type(data.get("version")) is not int or data["version"] < 1):
         raise ValueError("submitted result differs from its verdict or lacks runs")
-    _check_runs(data["runs"], verdict["runs"])
+    _check_runs(data["runs"], verdict["runs"], spec)
     # Older runs have no learning check on either side. Never fill in a missing copy.
     fields = ("version", "sha256", "verdict", "learning_check")
     if not _same(final, {k: data[k] for k in fields if k in data}):
@@ -230,11 +311,13 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
     if not isinstance(source, str) or not source.strip() or hashlib.sha256(source.encode()).hexdigest() != data["sha256"]:
         raise ValueError("submitted source differs from its digest")
     if writes:
+        if "starter" in spec and data["version"] != len(writes) + int(bool(spec["starter"])):
+            raise ValueError("incorrect number of successful writes")
         last = writes[-1]
         if (last["arguments"]["content"] != source or last["data"]["version"] != data["version"]
                 or last["data"]["sha256"] != data["sha256"]):
             raise ValueError("submission differs from last successful write")
-    elif data["version"] != 1:
+    elif data["version"] != 1 or ("starter" in spec and spec["starter"] != data["sha256"]):
         raise ValueError("missing write history")
     return data
 
@@ -253,7 +336,7 @@ def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
         task_id, _, sample = attempt.parent.name.rpartition("__s")
         if ends and (len(ends) != 1 or ends[0] is not events[-1]):
             raise ValueError("expected one final end event")
-        _check_events(events, task_id, sample)
+        spec = _check_events(events, task_id, sample, attempt.parent.parent)
         if not ends:
             if raw is not None:
                 raise ValueError("result.json without an end event")
@@ -261,7 +344,7 @@ def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
         end = ends[0]
         if raw is not None and not _same(json.loads(raw), end):
             raise ValueError("result.json is not the trace's end event")
-        return end, _validate_terminal(events, end, task_id)
+        return end, _validate_terminal(events, end, task_id, spec)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise ValueError(f"cannot verify {attempt}: {exc}") from exc
 

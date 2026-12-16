@@ -90,6 +90,11 @@ class Task:
     def env(self) -> EnvSpec:
         return ENVS[self.env_id]
 
+    def dispatch(self) -> dict:
+        """Fixed evaluation requirements. Scoring thresholds may change during a regrade."""
+        return {"budget": self.env.budget, "episodes": self.env.eval_episodes,
+                "starter": hashlib.sha256(self.starter.encode()).hexdigest() if self.starter else None}
+
     def validate(self) -> None:
         if self.env_id not in ENVS:
             raise ValueError(f"{self.id}: unknown environment {self.env_id}")

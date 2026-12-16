@@ -33,16 +33,20 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
     from rlab.tasks import evaluation_runs, verify
     task = load_tasks()["cliffwalking-build"]
     verdict = verify(task.env, full_runs(), evaluation_runs(task, "final"))
-    events = [{"type": "start", "task_id": task.id, "model": "scripted"}]
-    if submitted:
-        events.append({"type": "model", "turn": 1})
-        events.append({"type": "tool", "name": "submit", "status": "ok",
-                       "done": True, "reward": verdict["reward"],
-                       "data": {"source": SOURCE, "end_reason": "submitted", "version": 1,
-                                "runs": runs or full_runs(), "verdict": verdict, "sha256": DIGEST}})
+    events = [{"type": "start", "task_id": task.id, "model": "scripted", "dispatch": task.dispatch(),
+               "model_config": {}, "limits": {"max_calls_per_turn": 2}}]
     end = {"type": "end", "task_id": task.id, "status": "submitted" if submitted else "no_submission", "scored": True,
            "reward": verdict["reward"] if submitted else 0.0, "solved": submitted}
     if submitted:
+        calls = [{"id": "w", "name": "write_file", "arguments": json.dumps({"content": SOURCE})},
+                 {"id": "s", "name": "submit", "arguments": "{}"}]
+        events.append({"type": "model", "turn": 1, "tool_calls": calls, "usage": {}, "finish_reason": "tool_calls"})
+        events.append({"type": "tool", "turn": 1, "name": "write_file", "arguments": {"content": SOURCE},
+                       "status": "ok", "done": False, "text": "saved", "data": {"version": 1, "sha256": DIGEST}})
+        events.append({"type": "tool", "turn": 1, "name": "submit", "arguments": {}, "status": "ok",
+                       "done": True, "text": "submitted", "reward": verdict["reward"],
+                       "data": {"source": SOURCE, "end_reason": "submitted", "version": 1,
+                                "runs": runs or full_runs(), "verdict": verdict, "sha256": DIGEST}})
         end["final"] = {"version": 1, "verdict": verdict, "sha256": DIGEST}
     path = batch / f"{task.id}__s{sample}" / f"attempt-{attempt}"
     path.mkdir(parents=True)
@@ -191,7 +195,7 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
         verdict = verify(task.env, runs, evaluation_runs(task, "final"))
         path = stored_attempt(tmp_path, sample=sample, runs=runs)
         events = [json.loads(line) for line in (path / "trace.jsonl").read_text().splitlines()]
-        events[2]["data"]["verdict"] = verdict
+        events[3]["data"]["verdict"] = verdict
         events[-1].update(reward=verdict["reward"], solved=verdict["solved"],
                           final={"verdict": verdict, "version": 1, "sha256": DIGEST})  # one program
         (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))

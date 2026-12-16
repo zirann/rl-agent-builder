@@ -142,6 +142,10 @@ def model_factory(spec: str, temperature: float | None, max_tokens: int | None):
 def cmd_batch(args):
     tasks = load_tasks(args.tasks)
     selected = [t for t in tasks.values() if args.split in (None, t.split) and (not args.task or t.id in args.task)]
+    if not selected or set(args.task or ()) - {t.id for t in selected}:
+        raise SystemExit("batch: no matching tasks or requested task absent from the selected split")
+    if args.samples < 1 or args.concurrency < 1 or args.retries < 0:
+        raise SystemExit("batch: samples and concurrency must be positive, retries must be nonnegative")
     jobs = [(t.id, k) for t in selected for k in range(args.samples)]
     print(f"{len(jobs)} episodes ({len(selected)} tasks x {args.samples} samples), concurrency {args.concurrency}")
 
