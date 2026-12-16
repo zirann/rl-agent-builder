@@ -95,8 +95,7 @@ def turn_examples(tok, row, max_len, stats, targets="all", recovery_weight=1.0):
     for t, m in enumerate(messages):
         if m["role"] != "assistant" or (chosen is not None and t not in chosen):
             continue
-        if (targets == "skip-after-solved" and t > 0 and messages[t - 1]["role"] == "tool"
-                and "Solved: yes" in str(messages[t - 1].get("content", ""))
+        if (targets == "skip-after-solved" and t > 0 and experiment_verdict(messages, t - 1) == "yes"
                 and not any(c["function"]["name"] == "submit" for c in m.get("tool_calls", []))):
             stats["skipped_after_solved"] = stats.get("skipped_after_solved", 0) + 1
             continue
@@ -156,8 +155,8 @@ def main():
     args = ap.parse_args()
     if args.steps is not None and args.steps < 1:  # 0 used to fall through to --epochs: a full run (Codex, public review)
         ap.error("--steps must be a positive integer")
-    if not math.isfinite(args.recovery_weight) or args.recovery_weight < 0:  # a negative weight reverses the gradient
-        ap.error("--recovery-weight must be a finite number >= 0")
+    if not math.isfinite(args.recovery_weight) or args.recovery_weight <= 0:  # negative reverses the gradient; 0
+        ap.error("--recovery-weight must be a finite number > 0")  # makes all-recovery windows steps without a gradient
     if args.accum < 1:  # -1 gave a negative item count and saved an untrained adapter; 0 divided by zero (Codex)
         ap.error("--accum must be a positive integer")
     if args.steps is None and not (math.isfinite(args.epochs) and args.epochs > 0):
@@ -180,6 +179,8 @@ def main():
     if not examples:
         raise SystemExit(f"no trainable examples: {json.dumps(stats)}")
     n_items = args.steps * args.accum if args.steps is not None else int(len(examples) * args.epochs)
+    if n_items < 1:  # e.g. one example and --epochs 0.5: zero steps, then a division by zero (Codex)
+        raise SystemExit(f"--epochs {args.epochs} gives no training item for {len(examples)} examples")
     stats.update(items=n_items, epochs_equivalent=round(n_items / len(examples), 3), loss=args.loss,
                  targets=args.targets, recovery_weight=args.recovery_weight)
     print(json.dumps(stats), flush=True)

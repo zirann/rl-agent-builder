@@ -114,7 +114,8 @@ def attempt_result(attempt: Path) -> dict | None:
 
     The end event is written to the trace before result.json is renamed into place, so an interruption between the
     two leaves a complete outcome behind (review 4, S2: the old resume skipped it and drew the episode again). The
-    trace counts only if it parses completely and its end event belongs to this job's task.
+    trace counts only if it parses completely, ends with its end event (Codex: an end followed by later events is not
+    the attempt's outcome), and that event belongs to this job's task.
     """
     result = attempt / "result.json"
     if result.exists():
@@ -123,7 +124,7 @@ def attempt_result(attempt: Path) -> dict | None:
         events = [json.loads(line) for line in (attempt / "trace.jsonl").read_text().splitlines() if line.strip()]
     except (OSError, ValueError):
         return None
-    end = next((e for e in reversed(events) if e.get("type") == "end"), None)
+    end = events[-1] if events and events[-1].get("type") == "end" else None  # the attempt's last word, nothing after
     task_id = attempt.parent.name.rpartition("__s")[0]
     if end is None or "scored" not in end or end.get("task_id") != task_id:
         return None

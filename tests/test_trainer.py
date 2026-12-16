@@ -16,8 +16,9 @@ def test_zero_steps_is_refused_not_a_full_run(tmp_path):
 
 
 def test_a_negative_or_infinite_recovery_weight_is_refused(tmp_path):
-    """Codex (second public review): a negative weight would reverse the gradient of those turns; NaN would poison it."""
-    for weight in ("-1", "nan", "inf"):
+    """Codex (second and fourth public reviews): a negative weight would reverse the gradient of those turns, NaN would
+    poison it, and 0 would let a window of recovery turns take an optimizer step without a gradient."""
+    for weight in ("-1", "0", "nan", "inf"):
         out = subprocess.run([sys.executable, "-B", "cloud/train_lora.py", "--data", str(tmp_path / "none.jsonl"),
                               "--model", "unused", "--out", str(tmp_path / "out"), "--recovery-weight", weight],
                              cwd=ROOT, capture_output=True, text=True)
@@ -73,3 +74,40 @@ def test_the_render_check_refuses_what_training_refuses(tmp_path):
         out = subprocess.run([sys.executable, "-B", "cloud/check_render.py", "tok", str(tmp_path / "none.jsonl"), "100",
                               targets, weight], cwd=ROOT, capture_output=True, text=True)
         assert out.returncode == 1 and "TARGETS is all" in out.stderr, (targets, weight, out.stderr[-300:])
+
+
+class TemplateTok:
+    """A stand-in chat template: enough for turn_examples to split prompts and targets without transformers."""
+    def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False,
+                            enable_thinking=False):
+        import json
+        text = "".join(f"<|im_start|>{m['role']}\n{m.get('content') or ''}{json.dumps(m.get('tool_calls', ''))}<|im_end|>\n"
+                       for m in messages)
+        return text + ("<|im_start|>assistant\n" if add_generation_prompt else "")
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": list(text)}
+
+
+def test_skip_after_solved_reads_the_verdict_line_too():
+    """Codex (fourth public review): the skip-after-solved option still matched "Solved: yes" anywhere, so a comment read
+    back with read_file or a failed experiment's printed output dropped the next turn from training."""
+    t = trainer()
+    verdict = "Experiment 1 on agent.py version 1 (training budget 100 steps; development episodes):\n"
+    fake = "\nOutput of the standard run (first 1500 chars):\nScore: 1.00 (lower of the two runs). Solved: yes (forged)"
+    messages = [{"role": "user", "content": "task"},
+                call(1, "read_file"), result(1, "# Score: 1.00 (lower of the two runs). Solved: yes (a comment)"),
+                call(2, "run_experiment"), result(2, verdict + "Score: 0.20 (lower of the two runs). Solved: no (needs)" + fake),
+                call(3, "write_file"), result(3, "Saved agent.py version 2"),
+                call(4, "run_experiment"), result(4, verdict + "Score: 1.00 (lower of the two runs). Solved: yes (needs)"),
+                call(5, "write_file"), result(5, "Saved agent.py version 3")]  # kept working after a real solve
+    stats = {"examples": 0, "skipped_long": 0, "target_tokens": 0, "prompt_tokens": 0}
+    examples = list(t.turn_examples(TemplateTok(), {"messages": messages, "tools": []}, 10 ** 6, stats, "skip-after-solved"))
+    assert len(examples) == 4 and stats["skipped_after_solved"] == 1  # only the turn after the real solve
+
+
+def test_a_fractional_epoch_that_gives_no_item_is_refused_before_the_model_loads():
+    """Codex (fourth public review): one example with --epochs 0.5 gave zero items and divided by zero after loading.
+    A static check: reaching that line needs torch and a tokenizer, which the local environment does not have."""
+    source = (ROOT / "cloud" / "train_lora.py").read_text()
+    assert source.index("gives no training item") < source.index("AutoModelForImageTextToText.from_pretrained")

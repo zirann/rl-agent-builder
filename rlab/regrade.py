@@ -110,10 +110,13 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]
     # The batch's result must equal the submit event it came from; only the submit event is compared with the new
     # verdict, so a rule change shows as a change, not as an error (Codex, second public review).
+    # The batch's final record carries the submit event's program digest and full verdict, per-run returns included:
+    # a trace swapped with another sample's (same program, same score, other returns) no longer matches (Codex).
     submitted = (adopted or {}).get("final", {}) or {}
     if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - recorded["reward"]) >= 1e-9
                                 or bool(adopted.get("solved")) != bool(recorded["solved"])
-                                or submitted.get("sha256", submit["data"].get("sha256")) != submit["data"].get("sha256")):
+                                or submitted.get("sha256", submit["data"].get("sha256")) != submit["data"].get("sha256")
+                                or submitted.get("verdict", recorded) != recorded):
         row["error"], same = "the batch's result differs from the submit event", False
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
 
@@ -133,6 +136,8 @@ def rescore_batch(batch_dir, tasks) -> dict:
     for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
         try:
             n, result = latest_attempt(job)
+            if result is not None and not isinstance(result, dict):
+                raise ValueError("not a result object")
         except (OSError, ValueError) as exc:  # a damaged result.json fails this job, not the whole regrade (Codex)
             rows.append({"attempt": str(job), "task": job.name.rpartition("__s")[0], "same": False,
                          "error": f"unreadable result: {type(exc).__name__}"})

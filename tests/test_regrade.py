@@ -150,7 +150,35 @@ def test_errors_are_not_counted_as_changes_and_a_damaged_result_does_not_stop_th
     swapped = stored_attempt(tmp_path, sample=2)
     end = json.loads((swapped / "result.json").read_text())
     (swapped / "result.json").write_text(json.dumps({**end, "final": {"sha256": "another-program"}}))
-    with pytest.raises(SystemExit):
+    (stored_attempt(tmp_path, sample=3) / "result.json").write_text("[]")  # valid JSON, not a result (fourth review)
+    with pytest.raises(SystemExit) as done:
         main(["regrade", str(tmp_path)])
     out = json.loads(capsys.readouterr().out)
-    assert (out["submissions"], out["changed"], out["errors"]) == (3, 0, 2)
+    assert (out["submissions"], out["changed"], out["errors"]) == (4, 0, 3) and done.value.code == 1
+
+
+def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_path):
+    """Codex (fourth public review): two samples with one program and one score but different returns could swap traces
+    unnoticed, and a new rule would then credit one sample's returns to the other. The batch's final record keeps the
+    full verdict, which must equal the trace's."""
+    from rlab.tasks import evaluation_runs, verify
+    tasks = load_tasks()
+    task = tasks["cliffwalking-build"]
+    paths = []
+    for sample, value in ((0, -13.0), (1, -14.0)):  # both solve (threshold -17) with reward 1.0
+        runs = full_runs()
+        for r in runs:
+            r["eval"]["returns"] = [value] * task.env.eval_episodes
+        verdict = verify(task.env, runs, evaluation_runs(task, "final"))
+        path = stored_attempt(tmp_path, sample=sample, runs=runs)
+        events = [json.loads(line) for line in (path / "trace.jsonl").read_text().splitlines()]
+        events[1]["data"]["verdict"] = verdict
+        events[-1].update(reward=verdict["reward"], solved=verdict["solved"], final={"verdict": verdict, "version": 1})
+        (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        (path / "result.json").write_text(json.dumps(events[-1]))
+        paths.append(path / "trace.jsonl")
+    assert [r["same"] for r in rescore_batch(tmp_path, tasks)["rows"]] == [True, True]
+    first, second = paths[0].read_text(), paths[1].read_text()
+    paths[0].write_text(second)
+    paths[1].write_text(first)
+    assert all(not r["same"] and "differs" in r["error"] for r in rescore_batch(tmp_path, tasks)["rows"])

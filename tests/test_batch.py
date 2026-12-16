@@ -562,3 +562,16 @@ def test_a_batch_reads_its_script_once(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         cli.main(["batch", "--model", f"scripted:{script}", "--task", "cliffwalking-build", "--out", str(tmp_path / "out")])
     assert seen["steps"][0][2] == {"content": "# GOOD\n"} and seen["config"] == seen["manifest"]
+
+
+def test_an_end_event_followed_by_more_events_is_not_an_outcome(tmp_path):
+    """Codex (fourth public review): resume took any end event, read from the back, even with events after it."""
+    from rlab.runs import attempt_result
+    attempt = tmp_path / "t0__s0" / "attempt-1"
+    attempt.mkdir(parents=True)
+    end = {"type": "end", "task_id": "t0", "status": "submitted", "scored": True, "reward": 1.0, "solved": True}
+    events = [{"type": "start", "task_id": "t0"}, end]
+    (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    assert attempt_result(attempt) == end
+    (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [{"type": "start", "task_id": "t0"}]))
+    assert attempt_result(attempt) is None
