@@ -133,6 +133,14 @@ def resolve_model(name):
     from huggingface_hub import snapshot_download
     return snapshot_download(repo_id=name)
 
+def training_items(examples: int, steps: int | None, accum: int, epochs: float) -> int:
+    """Examples drawn for training: steps x accum, or a share of an epoch. Zero items would mean no optimizer step and,
+    in the scheduler, a division by zero after the model had loaded (Codex: one example with --epochs 0.5)."""
+    items = steps * accum if steps is not None else int(examples * epochs)
+    if items < 1:
+        raise SystemExit(f"--epochs {epochs} gives no training item for {examples} examples")
+    return items
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -178,9 +186,7 @@ def main():
                 for ex in turn_examples(tok, row, args.max_len, stats, args.targets, args.recovery_weight)]
     if not examples:
         raise SystemExit(f"no trainable examples: {json.dumps(stats)}")
-    n_items = args.steps * args.accum if args.steps is not None else int(len(examples) * args.epochs)
-    if n_items < 1:  # e.g. one example and --epochs 0.5: zero steps, then a division by zero (Codex)
-        raise SystemExit(f"--epochs {args.epochs} gives no training item for {len(examples)} examples")
+    n_items = training_items(len(examples), args.steps, args.accum, args.epochs)
     stats.update(items=n_items, epochs_equivalent=round(n_items / len(examples), 3), loss=args.loss,
                  targets=args.targets, recovery_weight=args.recovery_weight)
     print(json.dumps(stats), flush=True)

@@ -23,14 +23,20 @@ def full_runs():
 
 
 def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=True):
-    """A finished attempt: the trusted results a submit event keeps, then the end event and result.json."""
+    """A stored attempt as rlab writes one: the submit event with the trusted results, the program digest and the
+    verdict `verify` gives, then the end event and result.json carrying the same digest and verdict. `runs` replaces
+    the stored results afterwards, as an edited record would."""
+    from rlab.tasks import evaluation_runs, verify
     task = load_tasks()["cliffwalking-build"]
+    verdict = verify(task.env, full_runs(), evaluation_runs(task, "final"))
     events = [{"type": "start", "task_id": task.id, "model": "scripted"}]
     if submitted:
         events.append({"type": "tool", "name": "submit", "status": "ok",
-                       "data": {"version": 1, "runs": runs or full_runs(), "verdict": {"reward": 1.0, "solved": True}}})
+                       "data": {"version": 1, "runs": runs or full_runs(), "verdict": verdict, "sha256": "program-digest"}})
     end = {"type": "end", "task_id": task.id, "status": "submitted" if submitted else "no_submission", "scored": True,
-           "reward": 1.0 if submitted else 0.0, "solved": submitted}
+           "reward": verdict["reward"] if submitted else 0.0, "solved": submitted}
+    if submitted:
+        end["final"] = {"version": 1, "verdict": verdict, "sha256": "program-digest"}
     path = batch / f"{task.id}__s{sample}" / f"attempt-{attempt}"
     path.mkdir(parents=True)
     (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [end] * ended))
@@ -173,7 +179,8 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
         path = stored_attempt(tmp_path, sample=sample, runs=runs)
         events = [json.loads(line) for line in (path / "trace.jsonl").read_text().splitlines()]
         events[1]["data"]["verdict"] = verdict
-        events[-1].update(reward=verdict["reward"], solved=verdict["solved"], final={"verdict": verdict, "version": 1})
+        events[-1].update(reward=verdict["reward"], solved=verdict["solved"],
+                          final={"verdict": verdict, "version": 1, "sha256": "program-digest"})  # one program
         (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
         (path / "result.json").write_text(json.dumps(events[-1]))
         paths.append(path / "trace.jsonl")
@@ -182,3 +189,40 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
     paths[0].write_text(second)
     paths[1].write_text(first)
     assert all(not r["same"] and "differs" in r["error"] for r in rescore_batch(tmp_path, tasks)["rows"])
+
+
+def test_a_record_cannot_borrow_what_it_lacks_from_the_event_it_is_checked_against(tmp_path):
+    """Codex (fifth public review): a result.json without its final record took the digest and verdict from the
+    submit event being checked, so a trace swapped with another sample's still matched."""
+    attempt = stored_attempt(tmp_path)
+    end = json.loads((attempt / "result.json").read_text())
+    del end["final"]
+    (attempt / "result.json").write_text(json.dumps(end))
+    row = rescore_batch(tmp_path, load_tasks())["rows"][0]
+    assert not row["same"] and "differs" in row["error"]
+
+
+def test_returns_edited_under_an_unchanged_verdict_are_refused(tmp_path):
+    """Codex (fifth public review): editing the stored returns from -13 to -14 kept the recorded verdict and passed
+    under the old threshold, then a new threshold of -13.5 reported a rule change that was a record change."""
+    runs = full_runs()
+    for r in runs:
+        r["eval"]["returns"] = [-14.0] * len(r["eval"]["returns"])
+    stored_attempt(tmp_path, runs=runs)
+    row = rescore_batch(tmp_path, load_tasks())["rows"][0]
+    assert not row["same"] and "disagree" in row["error"]
+
+
+def test_malformed_fields_fail_their_job_only(tmp_path, capsys):
+    """Codex (fifth public review): a reward stored as text raised an uncaught TypeError for the whole batch, and a
+    result.json holding null was taken for an unfinished attempt."""
+    stored_attempt(tmp_path, sample=0)
+    text_reward = stored_attempt(tmp_path, sample=1)
+    end = json.loads((text_reward / "result.json").read_text())
+    (text_reward / "result.json").write_text(json.dumps({**end, "reward": "1.0"}))
+    (stored_attempt(tmp_path, sample=2) / "result.json").write_text("null")
+    with pytest.raises(SystemExit) as done:
+        main(["regrade", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert (out["submissions"], out["changed"], out["errors"], done.value.code) == (3, 0, 2, 1)
+    assert out["not_rescored"] == {}

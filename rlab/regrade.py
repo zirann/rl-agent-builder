@@ -107,18 +107,28 @@ def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
         verdict = verify(task.env, submit["data"]["runs"], evaluation_runs(task, "final"))
     except ResultMismatch as exc:
         return {**row, "error": f"stored results do not match the task: {exc}", "same": False}
+    # What no scoring rule changes must agree between the stored results and the recorded verdict: each run's
+    # status, training steps and mean return (Codex, fifth public review: returns edited under an unchanged verdict).
+    if not isinstance(recorded.get("runs"), list) or facts(recorded) != facts(verdict):
+        return {**row, "error": "the submit event's results and its verdict disagree", "same": False}
+    # The batch's record must equal the submit event it came from: score, program digest and the full verdict, none of
+    # them filled in from the event being checked (Codex, second, fourth and fifth public reviews). Only the submit
+    # event is compared with the new verdict, so a rule change is a change, not an error.
+    final = (adopted or {}).get("final") or {}
+    if adopted is not None and not (isinstance(adopted.get("reward"), (int, float)) and abs(adopted["reward"] - recorded["reward"]) < 1e-9
+                                    and adopted.get("solved") is recorded["solved"]
+                                    and isinstance(final.get("sha256"), str) and final["sha256"] == submit["data"].get("sha256")
+                                    and final.get("verdict") == recorded):
+        return {**row, "error": "the batch's result differs from the submit event", "same": False}
     same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] == verdict["solved"]
-    # The batch's result must equal the submit event it came from; only the submit event is compared with the new
-    # verdict, so a rule change shows as a change, not as an error (Codex, second public review).
-    # The batch's final record carries the submit event's program digest and full verdict, per-run returns included:
-    # a trace swapped with another sample's (same program, same score, other returns) no longer matches (Codex).
-    submitted = (adopted or {}).get("final", {}) or {}
-    if adopted is not None and (adopted.get("reward") is None or abs(adopted["reward"] - recorded["reward"]) >= 1e-9
-                                or bool(adopted.get("solved")) != bool(recorded["solved"])
-                                or submitted.get("sha256", submit["data"].get("sha256")) != submit["data"].get("sha256")
-                                or submitted.get("verdict", recorded) != recorded):
-        row["error"], same = "the batch's result differs from the submit event", False
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
+
+
+def facts(verdict: dict) -> list:
+    """The parts of a verdict that no scoring rule changes: per run, its name, status, training steps and mean return
+    (rounded to 9 digits, as stored)."""
+    return [(r.get("name"), r.get("status"), r.get("train_steps"),
+             None if r.get("mean_return") is None else round(float(r["mean_return"]), 9)) for r in verdict.get("runs", [])]
 
 
 def rescore_batch(batch_dir, tasks) -> dict:
@@ -136,8 +146,8 @@ def rescore_batch(batch_dir, tasks) -> dict:
     for job in sorted(p for p in batch_dir.iterdir() if p.is_dir() and "__s" in p.name):
         try:
             n, result = latest_attempt(job)
-            if result is not None and not isinstance(result, dict):
-                raise ValueError("not a result object")
+            if result is None and (job / f"attempt-{n}" / "result.json").exists() or not isinstance(result, (dict, type(None))):
+                raise ValueError("not a result object")  # e.g. a result.json holding null or a list
         except (OSError, ValueError) as exc:  # a damaged result.json fails this job, not the whole regrade (Codex)
             rows.append({"attempt": str(job), "task": job.name.rpartition("__s")[0], "same": False,
                          "error": f"unreadable result: {type(exc).__name__}"})
@@ -151,8 +161,8 @@ def rescore_batch(batch_dir, tasks) -> dict:
         attempt = job / f"attempt-{n}"
         try:
             row = rescore(attempt, tasks, result)
-        except (OSError, ValueError, KeyError, StopIteration) as exc:
-            row = {"task": job.name.rpartition("__s")[0], "error": f"unreadable trace: {type(exc).__name__}", "same": False}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:  # one job's bad record
+            row = {"task": job.name.rpartition("__s")[0], "error": f"unreadable record: {type(exc).__name__}", "same": False}
         if row is None:
             row = {"task": job.name.rpartition("__s")[0], "error": "submitted, but the trace has no submit event",
                    "same": False}

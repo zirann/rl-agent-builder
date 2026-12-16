@@ -70,7 +70,7 @@ def test_a_non_positive_accumulation_or_epoch_count_is_refused(tmp_path):
 
 
 def test_the_render_check_refuses_what_training_refuses(tmp_path):
-    for targets, weight in (("bogus", "1"), ("all", "-1"), ("first-solve", "nan")):
+    for targets, weight in (("bogus", "1"), ("all", "-1"), ("all", "0"), ("first-solve", "nan")):
         out = subprocess.run([sys.executable, "-B", "cloud/check_render.py", "tok", str(tmp_path / "none.jsonl"), "100",
                               targets, weight], cwd=ROOT, capture_output=True, text=True)
         assert out.returncode == 1 and "TARGETS is all" in out.stderr, (targets, weight, out.stderr[-300:])
@@ -107,7 +107,12 @@ def test_skip_after_solved_reads_the_verdict_line_too():
 
 
 def test_a_fractional_epoch_that_gives_no_item_is_refused_before_the_model_loads():
-    """Codex (fourth public review): one example with --epochs 0.5 gave zero items and divided by zero after loading.
-    A static check: reaching that line needs torch and a tokenizer, which the local environment does not have."""
+    """Codex (fourth and fifth public reviews): one example with --epochs 0.5 gave zero items and divided by zero after
+    the model had loaded. The count is checked by itself, and main() uses it before loading the model."""
+    import pytest
+    t = trainer()
+    assert t.training_items(1, None, 8, 2.0) == 2 and t.training_items(10, 116, 8, 2.0) == 928
+    with pytest.raises(SystemExit, match="gives no training item"):
+        t.training_items(1, None, 8, 0.5)
     source = (ROOT / "cloud" / "train_lora.py").read_text()
-    assert source.index("gives no training item") < source.index("AutoModelForImageTextToText.from_pretrained")
+    assert source.index("n_items = training_items(") < source.index("AutoModelForImageTextToText.from_pretrained")

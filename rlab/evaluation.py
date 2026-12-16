@@ -186,8 +186,8 @@ def learning_check(sandbox, task, source: str, final_runs: list) -> dict:
     the result came from what the program learned. A controller with a fixed law that probes the action meanings
     reaches full marks after one step (review 4, S1). If the program also solves with 1% of the budget, the solve did
     not need the full budget: "independent" (what a controller needing no learning shows, but not proof of it). If it
-    runs cleanly but does not solve: "dependent", evidence that
-    training mattered. A crash or other program failure at the small budget proves nothing either way: "inconclusive".
+    runs cleanly but does not solve: "dependent", consistent with training having mattered (a random retrain can
+    also fail). A crash or other program failure at the small budget proves nothing either way: "inconclusive".
     Limits: a sample-efficient learner can solve with 1% and reads as independent; a program can read its budget and
     behave differently. The verdict and reward never change; this is reported beside them.
     """
