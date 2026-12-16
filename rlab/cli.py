@@ -159,6 +159,8 @@ def cmd_batch(args):
     scored = [r for r in results if r.get("scored")]
     solved = sum(bool(r.get("solved")) for r in scored)
     print(f"finished: {len(scored)} scored, {len(results) - len(scored)} unscored, {solved} solved")
+    if any(r["status"] == "record_error" for r in results):
+        return 1
 
 
 def cmd_check(args):
@@ -195,6 +197,7 @@ def cmd_regrade(args):
     differ = [r for r in rows if not r["same"]]  # a verdict the rule changed, or a record that could not be rescored
     errors = sum("error" in r for r in differ)
     print(json.dumps({"submissions": len(rows), "changed": len(differ) - errors, "errors": errors,
+                      "empty_submissions": sum(bool(r.get("empty")) for r in rows),
                       "not_rescored": dict(skipped), "rows": differ if args.changed else rows}, indent=1))
     return 1 if errors else 0  # changed verdicts are the point of a regrade; records it could not rescore are not
 

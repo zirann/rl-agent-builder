@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -19,6 +20,7 @@ from openenv.core.generic_client import GenericEnvClient
 
 from .harness import Limits, run_episode
 from .report import load, narrative, render
+from .tasks import finite_return
 
 UNSCORED = ("provider_error", "infra_error", "harness_error")
 
@@ -109,32 +111,117 @@ def write_views(out: Path) -> None:
             pass
 
 
-def attempt_result(attempt: Path) -> dict | None:
-    """The outcome of one attempt: its result.json, or else the end event its trace closes with.
+def _same(a, b) -> bool:
+    # JSON equality with types. Python's True == 1 would otherwise hide a damaged field.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
-    The end event is written to the trace before result.json is renamed into place, so an interruption between the
-    two leaves a complete outcome behind (review 4, S2: the old resume skipped it and drew the episode again). The
-    trace counts only if it parses completely, ends with its end event (Codex: an end followed by later events is not
-    the attempt's outcome), and that event belongs to this job's task.
-    """
-    result = attempt / "result.json"
-    if result.exists():
-        return json.loads(result.read_text())
+
+def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | None:
+    """Check the stored outcome against its own events before deciding to reuse, skip or rescore it."""
+    status, reward, solved = end.get("status"), end.get("reward"), end.get("solved")
+    scored = status in ("submitted", "no_submission")
+    if (status not in UNSCORED and not scored) or end.get("scored") is not scored:
+        raise ValueError("invalid status or scored flag")
+    starts = [e for e in events if e["type"] == "start"]
+    if end.get("task_id") != task_id or any(e.get("task_id") != task_id for e in starts):
+        raise ValueError("the trace's task is not the job's")
+    if len(starts) > 1 or (scored and (not starts or starts[0] is not events[0])):
+        raise ValueError("missing or duplicate start")
+    if starts and "model" in end and starts[0].get("model") != end["model"]:
+        raise ValueError("the start and end models differ")
+    tools = [e for e in events if e["type"] == "tool" and e.get("status") == "ok"]
+    submits = [e for e in tools if e.get("name") == "submit"]
+    if len(submits) != int(status == "submitted"):
+        raise ValueError("terminal status differs from the successful submit count")
+    final = end.get("final")
+    if not scored:
+        if reward is not None or (solved is not None and solved is not False) or final is not None:
+            raise ValueError("unscored outcome contains a score")
+        return None
+    if type(reward) not in (int, float) or not 0 <= reward <= 1 or type(solved) is not bool:
+        raise ValueError("invalid score or solved flag")
+    if not submits:
+        if reward != 0 or solved or final is not None:
+            raise ValueError("nonzero or submitted outcome without a submission")
+        return None
+
+    submit, = submits
+    data = submit["data"]
+    if (submit is not tools[-1] or submit.get("done") is not True or data.get("end_reason") != "submitted"
+            or not _same(submit.get("reward"), reward) or not isinstance(final, dict)):
+        raise ValueError("the batch's result differs from the submit event")
+    writes = [e for e in tools if e["name"] == "write_file"]
+    if data == {"end_reason": "submitted", "verdict": None}:  # empty agent.py, no evaluation
+        if (writes or reward != 0 or solved or final.get("verdict") != {}
+                or any(final.get(k) is not None for k in ("version", "sha256", "learning_check"))):
+            raise ValueError("invalid empty submission")
+        return data
+
+    verdict = data["verdict"]
+    if (not isinstance(verdict, dict) or not isinstance(data.get("runs"), list) or not data["runs"]
+            or not _same(reward, verdict.get("reward")) or verdict.get("solved") is not solved
+            or type(data.get("version")) is not int or data["version"] < 1):
+        raise ValueError("submitted result differs from its verdict or lacks runs")
+    for run in data["runs"]:
+        if run.get("status") == "ok":
+            values = run["eval"]["returns"]
+            if not isinstance(values, list) or not values or not all(map(finite_return, values)):
+                raise ValueError("invalid stored returns")
+    # Older runs have no learning check on either side. Never fill in a missing copy.
+    fields = ("version", "sha256", "verdict", "learning_check")
+    if not _same(final, {k: data[k] for k in fields if k in data}):
+        raise ValueError("the batch's result differs from the submit event")
+    source = data["source"]
+    if not isinstance(source, str) or not source.strip() or hashlib.sha256(source.encode()).hexdigest() != data["sha256"]:
+        raise ValueError("submitted source differs from its digest")
+    if writes:
+        last = writes[-1]
+        if (last["arguments"]["content"] != source or last["data"]["version"] != data["version"]
+                or last["data"]["sha256"] != data["sha256"]):
+            raise ValueError("submission differs from last successful write")
+    elif data["version"] != 1:
+        raise ValueError("missing write history")
+    return data
+
+
+def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
+    """Read one frozen batch attempt once. Only a readable prefix without an end or result is unfinished."""
     try:
-        events = [json.loads(line) for line in (attempt / "trace.jsonl").read_text().splitlines() if line.strip()]
-    except (OSError, ValueError):
-        return None
-    if not all(isinstance(e, dict) for e in events):  # e.g. a last line holding null (Codex, sixth public review)
-        return None
-    end = events[-1] if events and events[-1].get("type") == "end" else None  # the attempt's last word, nothing after
-    task_id = attempt.parent.name.rpartition("__s")[0]
-    if end is None or "scored" not in end or end.get("task_id") != task_id:
-        return None
-    return end
+        events = load(attempt)
+        if any(not isinstance(e, dict) or not isinstance(e.get("type"), str) for e in events):
+            raise ValueError("the trace holds a non-event")
+        ends = [e for e in events if e["type"] == "end"]
+        try:
+            raw = (attempt / "result.json").read_text()
+        except FileNotFoundError:
+            raw = None
+        if not ends and raw is None:
+            if any("scored" in e or "final" in e for e in events):
+                raise ValueError("malformed terminal event")
+            return None, None
+        if len(ends) != 1 or ends[0] is not events[-1]:
+            raise ValueError("expected one final end event")
+        end = ends[0]
+        if "sample" in end and (type(end["sample"]) is not int
+                                or str(end["sample"]) != attempt.parent.name.rpartition("__s")[2]):
+            raise ValueError("wrong sample in terminal event")
+        if raw is not None and not _same(json.loads(raw), end):
+            raise ValueError("result.json is not the trace's end event")
+        return end, _validate_terminal(events, end, attempt.parent.name.rpartition("__s")[0])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
+        raise ValueError(f"cannot verify {attempt}: {exc}") from exc
+
+
+def attempt_result(attempt: Path) -> dict | None:
+    return read_attempt(attempt)[0]
 
 
 def attempts(job_dir: Path) -> list[tuple[int, Path]]:
-    return sorted((int(p.name.split("-")[1]), p) for p in job_dir.glob("attempt-*"))
+    try:
+        return sorted((int(p.name.removeprefix("attempt-")), p) for p in job_dir.iterdir()
+                      if p.name.startswith("attempt-"))
+    except FileNotFoundError:
+        return []
 
 
 def latest_attempt(job_dir: Path) -> tuple[int, dict | None]:
@@ -215,7 +302,7 @@ async def run_batch(url: str, make_model, jobs: list[tuple[str, int]], out: Path
     survives resumes; an attempt that fails without an outcome is written down as harness_error so it counts too
     (review 3, S2). An outcome already on disk, in result.json or as the end event of its trace, is never redrawn
     (review 4, S2). Attempts a killed process left without any outcome are rerun on resume, at most MAX_UNFINISHED
-    times. One writer per batch directory: a second one is refused. A storage failure stops the whole batch.
+    times. One writer per batch directory: a second one is refused. An unreadable record stops its job. A storage write failure stops the batch.
     """
     if len(set(jobs)) != len(jobs):
         raise ValueError("a job appears twice: two writers would race for one directory")
@@ -243,6 +330,14 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
     gate = asyncio.Semaphore(concurrency)
 
     async def job(task_id: str, sample: int) -> dict:
+        try:
+            return await resume(task_id, sample)
+        except (ValueError, OSError) as exc:
+            log(f"unreadable job {task_id}__s{sample}: {exc}")
+            return {"status": "record_error", "task_id": task_id, "sample": sample,
+                    "scored": False, "error": str(exc)}
+
+    async def resume(task_id: str, sample: int) -> dict:
         job_dir = out / f"{task_id}__s{sample}"
         n, result = latest_attempt(job_dir)
         if result is not None and not (job_dir / f"attempt-{n}" / "result.json").exists():
@@ -276,9 +371,9 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
                         raise
                     except Exception as exc:  # unexpected: keep an outcome that reached disk, never redraw it
                         log(f"error {job_dir.name} attempt {n}: {type(exc).__name__}: {exc}")
-                        saved = attempt / "result.json"
-                        result = (json.loads(saved.read_text()) if saved.exists()
-                                  else write_loss(attempt, task_id, f"{type(exc).__name__}: {exc}"))
+                        result = attempt_result(attempt) if attempt.exists() else None
+                        if result is None:
+                            result = write_loss(attempt, task_id, f"{type(exc).__name__}: {exc}")
                 log(f"done  {job_dir.name} attempt {n}: {(result or {}).get('status')} "
                     f"reward={(result or {}).get('reward')}")
 

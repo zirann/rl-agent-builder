@@ -3,6 +3,7 @@
 Run archives are not published, so the rescore is checked on a minimal stored attempt: the trusted results that a
 submit event keeps, without a transcript."""
 import dataclasses
+import hashlib
 import json
 
 import pytest
@@ -11,6 +12,9 @@ import rlab.envs as envs
 from rlab.cli import main
 from rlab.regrade import paired_runs, rescore, rescore_batch
 from rlab.tasks import load_tasks
+
+SOURCE = "# simple program"
+DIGEST = hashlib.sha256(SOURCE.encode()).hexdigest()
 
 
 def full_runs():
@@ -32,11 +36,13 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
     events = [{"type": "start", "task_id": task.id, "model": "scripted"}]
     if submitted:
         events.append({"type": "tool", "name": "submit", "status": "ok",
-                       "data": {"version": 1, "runs": runs or full_runs(), "verdict": verdict, "sha256": "program-digest"}})
+                       "done": True, "reward": verdict["reward"],
+                       "data": {"source": SOURCE, "end_reason": "submitted", "version": 1,
+                                "runs": runs or full_runs(), "verdict": verdict, "sha256": DIGEST}})
     end = {"type": "end", "task_id": task.id, "status": "submitted" if submitted else "no_submission", "scored": True,
            "reward": verdict["reward"] if submitted else 0.0, "solved": submitted}
     if submitted:
-        end["final"] = {"version": 1, "verdict": verdict, "sha256": "program-digest"}
+        end["final"] = {"version": 1, "verdict": verdict, "sha256": DIGEST}
     path = batch / f"{task.id}__s{sample}" / f"attempt-{attempt}"
     path.mkdir(parents=True)
     (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [end] * ended))
@@ -186,7 +192,7 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
         events = [json.loads(line) for line in (path / "trace.jsonl").read_text().splitlines()]
         events[1]["data"]["verdict"] = verdict
         events[-1].update(reward=verdict["reward"], solved=verdict["solved"],
-                          final={"verdict": verdict, "version": 1, "sha256": "program-digest"})  # one program
+                          final={"verdict": verdict, "version": 1, "sha256": DIGEST})  # one program
         (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
         (path / "result.json").write_text(json.dumps(events[-1]))
         paths.append(path / "trace.jsonl")
@@ -259,3 +265,13 @@ def test_returns_edited_to_keep_their_mean_are_refused(tmp_path):
     stored_attempt(tmp_path, runs=runs)
     row = rescore_batch(tmp_path, load_tasks())["rows"][0]
     assert not row["same"] and "disagree" in row["error"]
+
+
+
+def test_unrepresentable_return_does_not_abort_other_jobs(tmp_path):
+    runs = full_runs()
+    runs[0]["eval"]["returns"][0] = 10**309
+    stored_attempt(tmp_path, sample=0, runs=runs)
+    stored_attempt(tmp_path, sample=1)
+    bad, good = rescore_batch(tmp_path, load_tasks())["rows"]
+    assert "error" in bad and good["same"]

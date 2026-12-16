@@ -156,6 +156,13 @@ class ResultMismatch(ValueError):
     """The trusted side returned results that do not match the runs it was given: never scored (review 3, I1)."""
 
 
+def finite_return(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # JSON integers can exceed the range of a float.
+        return False
+
+
 def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
     """Score = the lower of the two runs' normalized mean returns; solved = both reach the threshold.
 
@@ -184,8 +191,7 @@ def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
         if status == "ok":
             returns = (result.get("eval") or {}).get("returns")
             if (not isinstance(returns, list) or len(returns) != len(run.eval_seeds)
-                    or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-                               for x in returns)):
+                    or not all(finite_return(x) for x in returns)):
                 raise ResultMismatch(f"run {run.name}: expected {len(run.eval_seeds)} finite returns")
             if type(steps) is not int or not 1 <= steps <= run.budget:
                 raise ResultMismatch(f"run {run.name}: training steps {steps!r} outside [1, {run.budget}]")

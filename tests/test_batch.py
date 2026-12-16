@@ -569,9 +569,104 @@ def test_an_end_event_followed_by_more_events_is_not_an_outcome(tmp_path):
     from rlab.runs import attempt_result
     attempt = tmp_path / "t0__s0" / "attempt-1"
     attempt.mkdir(parents=True)
-    end = {"type": "end", "task_id": "t0", "status": "submitted", "scored": True, "reward": 1.0, "solved": True}
+    end = {"type": "end", "task_id": "t0", "status": "no_submission", "scored": True, "reward": 0.0, "solved": False}
     events = [{"type": "start", "task_id": "t0"}, end]
     (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     assert attempt_result(attempt) == end
     (attempt / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events + [{"type": "start", "task_id": "t0"}]))
-    assert attempt_result(attempt) is None
+    with pytest.raises(ValueError, match="end event"):
+        attempt_result(attempt)
+
+
+
+def test_empty_submission_keeps_its_zero_without_a_fictitious_evaluation(tmp_path):
+    import dataclasses
+    from rlab.regrade import rescore_batch
+    result, = batch(tmp_path, lambda: Scripted([("s", "submit", {})], label="empty"), [("t0", 0)])
+    assert result["scored"] and result["status"] == "submitted" and result["reward"] == 0
+    row, = rescore_batch(tmp_path, TASKS)["rows"]
+    assert row["same"] and row["empty"] and row["reward"] == 0 and not row["solved"]
+    # A different task file with starter code cannot justify the empty record.
+    changed = {"t0": dataclasses.replace(TASKS["t0"], starter="# initial")}
+    assert "error" in rescore_batch(tmp_path, changed)["rows"][0]
+
+
+def test_read_failure_is_neither_an_interruption_nor_a_second_draw(tmp_path, monkeypatch):
+    from rlab.regrade import rescore_batch
+    jobs = [("t0", 0)]
+    batch(tmp_path, solver, jobs)
+    d = tmp_path / "t0__s0" / "attempt-1"
+    (d / "result.json").unlink()
+    original = Path.read_text
+    failed, calls = [], []
+
+    def one_failure(p, *args, **kwargs):
+        if p == d / "trace.jsonl" and not failed:
+            failed.append(p)
+            raise OSError(5, "transient read failure")
+        return original(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", one_failure)
+    bad, good = batch(tmp_path, lambda: calls.append(1) or solver(), jobs + [("t1", 0)])
+    assert bad["status"] == "record_error" and not bad["scored"] and good["solved"]
+    assert calls == [1] and not (d.parent / "attempt-2").exists()
+    failed.clear()
+    assert sum("error" in row for row in rescore_batch(tmp_path, TASKS)["rows"]) == 1
+    recovered, = batch(tmp_path, lambda: calls.append(1) or solver(), jobs)
+    assert recovered["solved"] and calls == [1] and (d / "result.json").exists()
+
+
+@pytest.mark.parametrize("case", ["missing_scored", "wrong_task", "skip", "version", "learning", "reward",
+                                  "bad_submit", "double_end", "missing_trace", "bad_tail", "missing_runs",
+                                  "wrong_source", "invalid_status", "nan", "false_zero"])
+def test_resume_metrics_and_regrade_refuse_the_same_bad_record(tmp_path, case):
+    from rlab.regrade import rescore_batch
+    jobs = [("t0", 0)]
+    batch(tmp_path, solver, jobs)
+    d = tmp_path / "t0__s0" / "attempt-1"
+    f, trace = d / "result.json", d / "trace.jsonl"
+    events = list(map(json.loads, trace.read_text().splitlines()))
+    end = events[-1]
+    submit = next(e for e in events if e.get("name") == "submit" and e["type"] == "tool")
+    if case in ("missing_scored", "wrong_task", "bad_tail"):
+        f.unlink()
+    if case == "missing_scored":
+        del end["scored"]
+    elif case == "wrong_task":
+        end["task_id"] = "t1"
+    elif case == "skip":
+        end["status"] = "no_submission"
+        f.write_text(json.dumps(end))
+    elif case == "version":
+        submit["data"]["version"] += 1
+    elif case == "learning":
+        submit["data"]["learning_check"]["outcome"] = "unavailable"
+    elif case == "reward":
+        f.write_text(json.dumps({**end, "reward": 0.25}))
+    elif case == "bad_submit":
+        submit["reward"] = 0.25
+    elif case == "double_end":
+        events.append(end)
+    elif case == "missing_runs":
+        del submit["data"]["runs"]
+    elif case == "wrong_source":
+        submit["data"]["source"] = "# edited"
+    elif case == "invalid_status":
+        end["status"], end["scored"] = "invalid", False
+        f.write_text(json.dumps(end))
+    elif case == "nan":
+        submit["data"]["runs"][0]["eval"]["returns"][0] = float("nan")
+    elif case == "false_zero":
+        end["reward"] = True  # Python treats True == 1.0
+        f.write_text(json.dumps(end))
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events) + ('{"type":' if case == "bad_tail" else ""))
+    if case == "missing_trace":
+        trace.unlink()
+    calls = []
+    result, = batch(tmp_path, lambda: calls.append(1) or solver(), jobs)
+    assert result["status"] == "record_error" and not result["scored"] and not calls
+    assert not (d.parent / "attempt-2").exists()
+    with pytest.raises(ValueError):
+        collect(tmp_path)
+    out = rescore_batch(tmp_path, TASKS)
+    assert out["skipped"] == {} and len(out["rows"]) == 1 and "error" in out["rows"][0]

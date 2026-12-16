@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import fmean
 
-from .runs import attempt_result, attempts as attempts_of, latest_attempt
+from .runs import attempt_result, attempts as attempts_of
 
 RESAMPLES = 2000
 
@@ -50,9 +50,10 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None) -> l
     present = set()
     for job_dir in sorted(p for p in Path(batch_dir).iterdir() if p.is_dir() and "__s" in p.name):
         present.add((job_dir.name.rpartition("__s")[0], int(job_dir.name.rpartition("__s")[2])))
-        n, result = latest_attempt(job_dir)
+        records = [(i, attempt_result(p)) for i, p in attempts_of(job_dir)]
+        n, result = records[-1] if records else (0, None)
         task_id, _, sample = job_dir.name.rpartition("__s")
-        attempts = [r for _, a in attempts_of(job_dir) if (r := attempt_result(a)) is not None]
+        attempts = [r for _, r in records if r is not None]
         row = {"task_id": task_id, "sample": int(sample), "attempts": n, "dir": str(job_dir / f"attempt-{n}"),
                "unscored_attempts": [a["status"] for a in attempts if not a.get("scored")]}
         row.update(result or {"status": "unfinished", "scored": False})

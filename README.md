@@ -41,6 +41,10 @@ A live run can request one extra model reply for a narrative. Use `--no-narrativ
 
 A controller can perform well without learning much from training. The two action mappings catch some fixed policies, but a high score alone does not establish how the controller acquired its behavior. Each solved submission also gets a learning check: the program is trained again with 1% of the budget, and whether it still solves is reported beside the reward without changing it. [Evaluation design](EVALUATION.md) explains the check, the control runs and remaining limitations.
 
+## Recover a batch and check its scores
+
+Repeat the batch command with the same configuration and output directory. The runner preserves a completed outcome if the trace was saved just before a process stopped. If the files disagree or a read fails, it stops that job and reports a record error. After addressing the storage issue, rerun the same command. The [evaluation guide](EVALUATION.md) explains the retry limits and how to rescore saved returns without a new model call.
+
 ## Recorded results
 
 The same small model was evaluated before and after LoRA fine-tuning on successful teacher trajectories. The change in mean reward was inconclusive. The train and test rows use different tasks.
