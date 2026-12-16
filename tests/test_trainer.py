@@ -132,3 +132,21 @@ def test_a_repeated_call_id_is_matched_to_the_nearest_call():
                 {"role": "tool", "tool_call_id": "same",
                  "content": verdict + "Score: 1.00 (lower of the two runs). Solved: yes (needs)"}]
     assert t.experiment_verdict(messages, 4) == "yes" and t.experiment_verdict(messages, 2) is None
+
+
+def test_training_reads_the_whole_preceding_tool_group():
+    t = trainer()
+    for solved in ("yes", "no"):
+        for experiment_first in (True, False):
+            tools = [(call(1, "run_experiment"), result(1, "Score: 0.5 (lower of the two runs). Solved: " + solved)),
+                     (call(2, "read_file"), result(2, "Score: 0.5 (lower of the two runs). Solved: yes"))]
+            if not experiment_first:
+                tools.reverse()
+            turn = {**tools[0][0], "tool_calls": [pair[0]["tool_calls"][0] for pair in tools]}
+            messages = [{"role": "user", "content": "task"}, turn, *[pair[1] for pair in tools],
+                        call(3, "write_file"), result(3, "Saved")]
+            assert t.recovering(messages, 4) == (solved == "no")
+            stats = {"examples": 0, "skipped_long": 0, "target_tokens": 0, "prompt_tokens": 0}
+            rows = list(t.turn_examples(TemplateTok(), {"messages": messages, "tools": []},
+                                        10**6, stats, "skip-after-solved", recovery_weight=2))
+            assert [r[2] for r in rows] == ([1] if solved == "yes" else [1, 2])

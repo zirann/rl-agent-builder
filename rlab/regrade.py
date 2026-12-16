@@ -79,8 +79,6 @@ def _rescore(data, task, end):
         verdict = verify(task.env, data["runs"], evaluation_runs(task, "final"))
     except ResultMismatch as exc:
         return {**row, "error": f"stored results do not match the task: {exc}", "same": False}
-    if not isinstance(recorded.get("runs"), list) or facts(recorded, recorded) != facts(verdict, recorded):
-        return {**row, "error": "the submit event's results and its verdict disagree", "same": False}
     same = abs(recorded["reward"] - verdict["reward"]) < 1e-9 and recorded["solved"] is verdict["solved"]
     return {**row, "reward": verdict["reward"], "solved": verdict["solved"], "same": same}
 
@@ -88,25 +86,15 @@ def _rescore(data, task, end):
 def rescore(attempt_dir, tasks, adopted: dict | None = None) -> dict | None:
     """Rescore a completed batch submission. Validate both outcome copies even when called directly."""
     from .runs import read_attempt
-    end, data = read_attempt(Path(attempt_dir))
+    try:
+        end, data = read_attempt(Path(attempt_dir))
+    except ValueError as exc:
+        return {"same": False, "error": f"stored results do not match the task or record: {exc}"}
     if adopted is not None and end != adopted:
         raise ValueError("adopted result differs from attempt")
     if data is None:
         return None
     return _rescore(data, tasks[end["task_id"]], end)
-
-
-
-def facts(verdict: dict, recorded: dict) -> list:
-    """The parts of a verdict that no scoring rule changes: per run, its name, status, training steps, mean return and,
-    where the recorded run has one, the half-width of its interval. Returns edited so that their mean stays put still
-    change the spread; an edit that keeps both is not detected, since a verdict does not store each return. Records
-    from before candidate 5, and X5's arms that hid the interval, store none and are checked on the mean alone."""
-    shown = [r.get("interval") is not None for r in recorded.get("runs", [])]
-    return [(r.get("name"), r.get("status"), r.get("train_steps"),
-             None if r.get("mean_return") is None else round(float(r["mean_return"]), 9),
-             r.get("interval") if k < len(shown) and shown[k] else None) for k, r in enumerate(verdict.get("runs", []))]
-
 
 def rescore_batch(batch_dir, tasks) -> dict:
     """Rescore the latest attempt per job. A corrupt record fails its job without hiding the rest."""

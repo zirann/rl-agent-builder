@@ -35,6 +35,7 @@ def stored_attempt(batch, sample=0, submitted=True, attempt=1, runs=None, ended=
     verdict = verify(task.env, full_runs(), evaluation_runs(task, "final"))
     events = [{"type": "start", "task_id": task.id, "model": "scripted"}]
     if submitted:
+        events.append({"type": "model", "turn": 1})
         events.append({"type": "tool", "name": "submit", "status": "ok",
                        "done": True, "reward": verdict["reward"],
                        "data": {"source": SOURCE, "end_reason": "submitted", "version": 1,
@@ -190,7 +191,7 @@ def test_a_trace_swapped_with_another_sample_of_the_same_program_is_refused(tmp_
         verdict = verify(task.env, runs, evaluation_runs(task, "final"))
         path = stored_attempt(tmp_path, sample=sample, runs=runs)
         events = [json.loads(line) for line in (path / "trace.jsonl").read_text().splitlines()]
-        events[1]["data"]["verdict"] = verdict
+        events[2]["data"]["verdict"] = verdict
         events[-1].update(reward=verdict["reward"], solved=verdict["solved"],
                           final={"verdict": verdict, "version": 1, "sha256": DIGEST})  # one program
         (path / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))

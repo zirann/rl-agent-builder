@@ -358,3 +358,10 @@ def test_ad_hoc_environments_do_not_collide_with_the_dataset_and_are_preflighted
     with pytest.raises(SystemExit, match="cannot run in the sandbox image"):
         adhoc_task(argparse.Namespace(env_id="Acrobot-v1", env_kwargs=None, solved=None, budget=1000),
                    sandbox_factory=Missing)
+
+
+def test_episode_count_must_agree_even_with_the_right_number_of_returns():
+    results = [run("standard", 500.0), run("relabeled", 500.0)]
+    results[0]["eval"]["episodes"] = 0
+    with pytest.raises(ResultMismatch):
+        verify(CARTPOLE, results, dispatched())

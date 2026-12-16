@@ -50,12 +50,24 @@ def collect(batch_dir: Path, expected: list[tuple[str, int]] | None = None) -> l
     present = set()
     for job_dir in sorted(p for p in Path(batch_dir).iterdir() if p.is_dir() and "__s" in p.name):
         present.add((job_dir.name.rpartition("__s")[0], int(job_dir.name.rpartition("__s")[2])))
-        records = [(i, attempt_result(p)) for i, p in attempts_of(job_dir)]
-        n, result = records[-1] if records else (0, None)
+        found = attempts_of(job_dir)
+        n, result = (found[-1][0], attempt_result(found[-1][1])) if found else (0, None)
         task_id, _, sample = job_dir.name.rpartition("__s")
-        attempts = [r for _, r in records if r is not None]
+        unscored, unreadable = [], []
+        for i, path in found[:-1]:
+            try:
+                prior = attempt_result(path)
+            except ValueError:
+                unreadable.append(i)
+                continue
+            if prior and not prior["scored"]:
+                unscored.append(prior["status"])
+        if result and not result["scored"]:
+            unscored.append(result["status"])
         row = {"task_id": task_id, "sample": int(sample), "attempts": n, "dir": str(job_dir / f"attempt-{n}"),
-               "unscored_attempts": [a["status"] for a in attempts if not a.get("scored")]}
+               "unscored_attempts": unscored}
+        if unreadable:
+            row["unreadable_prior_attempts"] = unreadable
         row.update(result or {"status": "unfinished", "scored": False})
         if result and result.get("status") == "submitted":
             verdict = (result.get("final") or {}).get("verdict") or {}

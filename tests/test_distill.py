@@ -1,45 +1,45 @@
-"""Distillation export: train-split only, solved only, exact transcript cut after the submit turn."""
+"""Distillation export uses the same batch records as resume and regrade."""
 import json
 
 import pytest
 
 from rlab.distill import export
+from rlab.models import Scripted
+from rlab.report import load
 from rlab.tasks import Task
+from test_batch import batch, solver
 
 TASKS = {"tr": Task("tr", "CliffWalking-v1", "build", "train"), "te": Task("te", "CliffWalking-v1", "build", "test")}
-SUBMIT = {"role": "assistant", "content": "Submit.", "tool_calls": [
-    {"id": "c2", "type": "function", "function": {"name": "submit", "arguments": "{}"}}]}
-
-
-def episode(root, task_id, sample, solved, reward=1.0, status="submitted"):
-    d = root / f"{task_id}__s{sample}" / "attempt-1"
-    d.mkdir(parents=True)
-    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"},
-                {"role": "assistant", "content": "Write.", "tool_calls": [
-                    {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": '{"content": "x"}'}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": "Saved"}, SUBMIT,
-                {"role": "tool", "tool_call_id": "c2", "content": "Final score: 1.0"}]
-    events = [{"type": "start"}, {"type": "transcript", "messages": messages, "tools": [{"type": "function"}]},
-              {"type": "end"}]
-    (d / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-    (d / "result.json").write_text(json.dumps({"status": status, "scored": True, "reward": reward, "solved": solved}))
 
 
 def test_keeps_only_solved_train_episodes_and_cuts_after_submit(tmp_path):
-    batch = tmp_path / "teacher"
-    episode(batch, "tr", 0, solved=True)
-    episode(batch, "tr", 1, solved=False, reward=0.4)
-    episode(batch, "tr", 2, solved=False, reward=0.0, status="no_submission")
-    stats = export([batch], TASKS, tmp_path / "sft.jsonl")
-    rows = [json.loads(line) for line in (tmp_path / "sft.jsonl").read_text().splitlines()]
+    root = tmp_path / "teacher"
+    models = iter([solver(), Scripted([("test", "write_file", {"content": "# bad"}), ("done", "submit", {})]),
+                   Scripted([("wait", None, None)] * 30)])
+    results = batch(root, lambda: next(models), [("tr", i) for i in range(3)], concurrency=1, tasks=TASKS)
+    assert [(r["status"], r["solved"]) for r in results] == [
+        ("submitted", True), ("submitted", False), ("no_submission", False)]
+    stats = export([root], TASKS, tmp_path / "sft.jsonl")
+    rows = list(map(json.loads, (tmp_path / "sft.jsonl").read_text().splitlines()))
+    transcript = next(e for e in load(root / "tr__s0" / "attempt-1") if e["type"] == "transcript")
     assert stats["examples"] == 1 and len(rows) == 1
-    assert rows[0]["messages"][-1] == SUBMIT and rows[0]["tools"] == [{"type": "function"}]
+    assert rows[0]["messages"] == transcript["messages"][:-1] and rows[0]["tools"] == transcript["tools"]
+    assert rows[0]["messages"][-1]["tool_calls"][0]["function"]["name"] == "submit"
     assert [s["kept"] for s in stats["sources"]] == [True, False, False]
 
 
 def test_refuses_test_split_episodes(tmp_path):
-    batch = tmp_path / "teacher"
-    episode(batch, "tr", 0, solved=True)
-    episode(batch, "te", 0, solved=True)
+    root = tmp_path / "teacher"
+    batch(root, solver, [("tr", 0), ("te", 0)], tasks=TASKS)
     with pytest.raises(ValueError, match="train-only"):
-        export([batch], TASKS, tmp_path / "sft.jsonl")
+        export([root], TASKS, tmp_path / "sft.jsonl")
+
+
+def test_inconsistent_solve_never_becomes_training_data(tmp_path):
+    root, out = tmp_path / "teacher", tmp_path / "sft.jsonl"
+    batch(root, solver, [("tr", 0)], tasks=TASKS)
+    result = root / "tr__s0" / "attempt-1" / "result.json"
+    result.write_text(json.dumps({**json.loads(result.read_text()), "reward": 0.25}))
+    with pytest.raises(ValueError, match="end event"):
+        export([root], TASKS, out)
+    assert not out.exists()

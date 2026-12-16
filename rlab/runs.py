@@ -20,7 +20,7 @@ from openenv.core.generic_client import GenericEnvClient
 
 from .harness import Limits, run_episode
 from .report import load, narrative, render
-from .tasks import finite_return
+from .tasks import run_facts
 
 UNSCORED = ("provider_error", "infra_error", "harness_error")
 
@@ -36,7 +36,7 @@ class StorageError(RuntimeError):
 
 
 async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = Limits(),
-                     write_narrative: bool = False) -> dict:
+                     write_narrative: bool = False, sample: int | None = None) -> dict:
     """Run one episode into `out`. Returns its summary, persisted as result.json, or raises StorageError.
 
     result.json is written right after the episode ends and before anything derived from the trace, so a failure
@@ -54,6 +54,8 @@ async def run_to_dir(url: str, model, task_id: str, out: Path, limits: Limits = 
     summary = None
 
     def record(event):
+        if sample is not None and event["type"] in ("start", "end"):
+            event["sample"] = sample
         if not broken:
             try:
                 trace.write(json.dumps(event) + "\n")
@@ -116,19 +118,76 @@ def _same(a, b) -> bool:
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
 
 
+def _check_events(events, task_id, sample):
+    """A cut-off trace may end early, but it must still belong to this job and follow the harness order."""
+    previous = None
+    done = False
+    for event in events:
+        kind = event["type"]
+        if event.get("task_id", task_id) != task_id or (kind == "start" and "task_id" not in event):
+            raise ValueError("the trace's task is not the job's")
+        if "sample" in event and (type(event["sample"]) is not int or str(event["sample"]) != sample):
+            raise ValueError("wrong sample in trace")
+        if kind == "end":
+            return
+        if done and kind != "transcript":
+            raise ValueError("event after terminal tool")
+        if ("scored" in event or "final" in event or kind not in
+                ("start", "model", "tool", "provider_error", "context_limit", "harness_error", "transcript")
+                or (previous is None and kind not in ("start", "harness_error"))
+                or (previous is not None and kind == "start")
+                or (kind == "tool" and previous not in ("model", "tool"))
+                or (previous in ("provider_error", "context_limit", "harness_error") and kind != "transcript")
+                or previous == "transcript"):
+            raise ValueError(f"invalid trace event {kind} after {previous}")
+        if kind == "tool":
+            done = event.get("done") is True
+        previous = kind
+
+
+def _check_runs(runs, recorded):
+    """Check the shared facts before any reader can reuse a score. Old trials sometimes hid intervals."""
+    by_name = {r["name"]: r for r in runs}
+    if len(runs) != 2 or set(by_name) != {"standard", "relabeled"} or len(recorded) != 2:
+        raise ValueError("expected both evaluation runs")
+    if runs[0]["budget"] != runs[1]["budget"]:
+        raise ValueError("evaluation budgets disagree")
+    counts = set()
+    for name, saved in zip(("standard", "relabeled"), recorded):
+        result = by_name[name]
+        if result.get("relabel") is not (name == "relabeled"):
+            raise ValueError("incorrect action labeling")
+        observed = run_facts(result)
+        if observed["status"] == "ok":
+            counts.add(result["eval"]["episodes"])
+        if saved.get("interval") is None:
+            observed.pop("interval")
+        if not _same(observed, {k: saved[k] for k in observed}):
+            raise ValueError("the submit event's results and its verdict disagree")
+    if len(counts) > 1:
+        raise ValueError("evaluation episode counts disagree")
+
+
 def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | None:
     """Check the stored outcome against its own events before deciding to reuse, skip or rescore it."""
     status, reward, solved = end.get("status"), end.get("reward"), end.get("solved")
     scored = status in ("submitted", "no_submission")
     if (status not in UNSCORED and not scored) or end.get("scored") is not scored:
         raise ValueError("invalid status or scored flag")
-    starts = [e for e in events if e["type"] == "start"]
-    if end.get("task_id") != task_id or any(e.get("task_id") != task_id for e in starts):
+    if end.get("task_id") != task_id:
         raise ValueError("the trace's task is not the job's")
-    if len(starts) > 1 or (scored and (not starts or starts[0] is not events[0])):
-        raise ValueError("missing or duplicate start")
-    if starts and "model" in end and starts[0].get("model") != end["model"]:
+    start = events[0] if events[0]["type"] == "start" else None
+    if scored and not start:
+        raise ValueError("missing start")
+    if start and start.get("sample") != end.get("sample"):
+        raise ValueError("sample differs between start and end")
+    if start and "model" in end and start.get("model") != end["model"]:
         raise ValueError("the start and end models differ")
+    errors = [e["type"] for e in events if e["type"] in ("provider_error", "harness_error")]
+    if errors != ([status] if status in ("provider_error", "harness_error") else []):
+        raise ValueError("outcome and recorded failure disagree")
+    if status == "infra_error" and not any(e["type"] == "tool" and e.get("status") == status for e in events):
+        raise ValueError("missing infrastructure failure")
     tools = [e for e in events if e["type"] == "tool" and e.get("status") == "ok"]
     submits = [e for e in tools if e.get("name") == "submit"]
     if len(submits) != int(status == "submitted"):
@@ -162,11 +221,7 @@ def _validate_terminal(events: list[dict], end: dict, task_id: str) -> dict | No
             or not _same(reward, verdict.get("reward")) or verdict.get("solved") is not solved
             or type(data.get("version")) is not int or data["version"] < 1):
         raise ValueError("submitted result differs from its verdict or lacks runs")
-    for run in data["runs"]:
-        if run.get("status") == "ok":
-            values = run["eval"]["returns"]
-            if not isinstance(values, list) or not values or not all(map(finite_return, values)):
-                raise ValueError("invalid stored returns")
+    _check_runs(data["runs"], verdict["runs"])
     # Older runs have no learning check on either side. Never fill in a missing copy.
     fields = ("version", "sha256", "verdict", "learning_check")
     if not _same(final, {k: data[k] for k in fields if k in data}):
@@ -195,19 +250,18 @@ def read_attempt(attempt: Path) -> tuple[dict | None, dict | None]:
             raw = (attempt / "result.json").read_text()
         except FileNotFoundError:
             raw = None
-        if not ends and raw is None:
-            if any("scored" in e or "final" in e for e in events):
-                raise ValueError("malformed terminal event")
-            return None, None
-        if len(ends) != 1 or ends[0] is not events[-1]:
+        task_id, _, sample = attempt.parent.name.rpartition("__s")
+        if ends and (len(ends) != 1 or ends[0] is not events[-1]):
             raise ValueError("expected one final end event")
+        _check_events(events, task_id, sample)
+        if not ends:
+            if raw is not None:
+                raise ValueError("result.json without an end event")
+            return None, None
         end = ends[0]
-        if "sample" in end and (type(end["sample"]) is not int
-                                or str(end["sample"]) != attempt.parent.name.rpartition("__s")[2]):
-            raise ValueError("wrong sample in terminal event")
         if raw is not None and not _same(json.loads(raw), end):
             raise ValueError("result.json is not the trace's end event")
-        return end, _validate_terminal(events, end, attempt.parent.name.rpartition("__s")[0])
+        return end, _validate_terminal(events, end, task_id)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise ValueError(f"cannot verify {attempt}: {exc}") from exc
 
@@ -272,13 +326,14 @@ def check_manifest(out: Path, config: dict) -> None:
 def write_loss(attempt: Path, task_id: str, error: str) -> dict:
     """An attempt that ended without an outcome, written down as unscored so it uses up the retry limit on resume too.
     Its trace gets the failure and the end event as well, so no result.json is without a trace (review 4, S2)."""
-    result = {"type": "end", "task_id": task_id, "status": "harness_error", "reward": None, "scored": False,
+    sample = int(attempt.parent.name.rpartition("__s")[2])
+    result = {"type": "end", "task_id": task_id, "sample": sample, "status": "harness_error", "reward": None, "scored": False,
               "error": error[:300]}
     try:
         attempt.mkdir(parents=True, exist_ok=True)
         with (attempt / "trace.jsonl").open("a") as trace:
             if trace.tell() == 0:
-                trace.write(json.dumps({"type": "start", "task_id": task_id, "started": False}) + "\n")
+                trace.write(json.dumps({"type": "start", "task_id": task_id, "sample": sample, "started": False}) + "\n")
             trace.write(json.dumps({"type": "harness_error", "error": error[:500]}) + "\n")
             trace.write(json.dumps(result) + "\n")
         write_atomic(attempt / "result.json", json.dumps(result, indent=1))
@@ -366,7 +421,7 @@ async def _run_locked(url, make_model, jobs, out: Path, concurrency, retries, li
                     result = write_loss(attempt, task_id, f"model factory: {type(exc).__name__}: {exc}")
                 else:
                     try:
-                        result = await run_to_dir(url, model, task_id, attempt, limits)
+                        result = await run_to_dir(url, model, task_id, attempt, limits, sample=sample)
                     except StorageError:
                         raise
                     except Exception as exc:  # unexpected: keep an outcome that reached disk, never redraw it

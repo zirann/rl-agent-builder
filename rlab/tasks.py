@@ -163,6 +163,33 @@ def finite_return(value) -> bool:
         return False
 
 
+def run_facts(result: dict) -> dict:
+    """Observed quantities independent of the task's thresholds and normalization."""
+    name, status = result["name"], result["status"]
+    budget = result.get("budget")
+    if type(budget) is not int or budget < 1:
+        raise ResultMismatch(f"run {name}: invalid budget")
+    steps = (result.get("train") or {}).get("steps")
+    if status == "ok":
+        evaluation = result.get("eval") or {}
+        returns = evaluation.get("returns")
+        if (not isinstance(returns, list) or not returns or type(evaluation.get("episodes")) is not int
+                or evaluation["episodes"] != len(returns) or not all(map(finite_return, returns))):
+            raise ResultMismatch(f"run {name}: expected one finite return per evaluation episode")
+        if type(steps) is not int or not 1 <= steps <= budget:
+            raise ResultMismatch(f"run {name}: training steps {steps!r} outside [1, {budget}]")
+        mean, half = interval(returns)
+        if not finite_return(mean):
+            raise ResultMismatch(f"run {name}: nonfinite mean")
+    elif status in PROGRAM_FAILURES:
+        mean = half = None
+    else:
+        raise ResultMismatch(f"run {name}: status {status!r} is not a scorable outcome")
+    return {"name": name, "status": status, "mean_return": mean,
+            "interval": None if half is None or math.isinf(half) else round(half, 4),
+            "train_steps": steps, "error": result.get("error")}
+
+
 def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
     """Score = the lower of the two runs' normalized mean returns; solved = both reach the threshold.
 
@@ -186,24 +213,11 @@ def verify(spec: EnvSpec, results: list[dict], expected: list[Run]) -> dict:
         result = by_name[run.name]
         if result.get("relabel") is not run.relabel or result.get("budget") != run.budget:  # review 4, S1
             raise ResultMismatch(f"run {run.name}: labeling or budget differs from what was dispatched")
-        status = result.get("status")
-        steps = (result.get("train") or {}).get("steps")
-        if status == "ok":
-            returns = (result.get("eval") or {}).get("returns")
-            if (not isinstance(returns, list) or len(returns) != len(run.eval_seeds)
-                    or not all(finite_return(x) for x in returns)):
-                raise ResultMismatch(f"run {run.name}: expected {len(run.eval_seeds)} finite returns")
-            if type(steps) is not int or not 1 <= steps <= run.budget:
-                raise ResultMismatch(f"run {run.name}: training steps {steps!r} outside [1, {run.budget}]")
-            mean, half = interval(returns)
-        elif status in PROGRAM_FAILURES:
-            mean = half = None
-        else:
-            raise ResultMismatch(f"run {run.name}: status {status!r} is not a scorable outcome")
-        scored.append({"name": run.name, "status": status, "mean_return": mean,
-                       "interval": None if half is None or math.isinf(half) else round(half, 4),
-                       "score": spec.normalize(mean) if mean is not None else 0.0,
-                       "train_steps": steps, "error": result.get("error")})
+        fact = run_facts(result)
+        if fact["status"] == "ok" and result["eval"]["episodes"] != len(run.eval_seeds):
+            raise ResultMismatch(f"run {run.name}: expected {len(run.eval_seeds)} finite returns")
+        mean = fact["mean_return"]
+        scored.append({**fact, "score": spec.normalize(mean) if mean is not None else 0.0})
     solved = all(r["mean_return"] is not None and r["mean_return"] >= spec.solved for r in scored)
     return {"reward": min(r["score"] for r in scored), "solved": solved, "close_call": close_call(scored, spec.solved, solved),
             "runs": scored}

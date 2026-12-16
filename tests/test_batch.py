@@ -79,7 +79,7 @@ def test_resume_skips_finished_jobs_and_keeps_partial_attempts(tmp_path):
     assert [r["solved"] for r in first] == [True, True]
     crashed = tmp_path / "t2__s0" / "attempt-1"  # simulate a process killed mid-episode
     crashed.mkdir(parents=True)
-    (crashed / "trace.jsonl").write_text('{"type": "start"}\n')
+    (crashed / "trace.jsonl").write_text('{"type": "start", "task_id": "t2"}\n')
     calls = []
     results = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0), ("t1", 0), ("t2", 0)])
     assert len(calls) == 1 and all(r["solved"] for r in results)
@@ -618,7 +618,8 @@ def test_read_failure_is_neither_an_interruption_nor_a_second_draw(tmp_path, mon
 
 @pytest.mark.parametrize("case", ["missing_scored", "wrong_task", "skip", "version", "learning", "reward",
                                   "bad_submit", "double_end", "missing_trace", "bad_tail", "missing_runs",
-                                  "wrong_source", "invalid_status", "nan", "false_zero"])
+                                  "wrong_source", "invalid_status", "nan", "false_zero", "wrong_returns", "episode_count",
+                                  "loss_after_submit", "status_without_failure", "missing_sample"])
 def test_resume_metrics_and_regrade_refuse_the_same_bad_record(tmp_path, case):
     from rlab.regrade import rescore_batch
     jobs = [("t0", 0)]
@@ -654,6 +655,20 @@ def test_resume_metrics_and_regrade_refuse_the_same_bad_record(tmp_path, case):
     elif case == "invalid_status":
         end["status"], end["scored"] = "invalid", False
         f.write_text(json.dumps(end))
+    elif case == "loss_after_submit":
+        events.insert(-2, {"type": "model", "turn": 3})
+    elif case == "status_without_failure":
+        events.remove(submit)
+        end.update(status="provider_error", reward=None, solved=False, scored=False, final=None)
+        f.write_text(json.dumps(end))
+    elif case == "missing_sample":
+        end.pop("sample")
+        f.unlink()
+    elif case == "wrong_returns":
+        ev = submit["data"]["runs"][0]["eval"]
+        ev["returns"] = [-100.0] * ev["episodes"]
+    elif case == "episode_count":
+        submit["data"]["runs"][0]["eval"]["episodes"] = 0
     elif case == "nan":
         submit["data"]["runs"][0]["eval"]["returns"][0] = float("nan")
     elif case == "false_zero":
@@ -670,3 +685,40 @@ def test_resume_metrics_and_regrade_refuse_the_same_bad_record(tmp_path, case):
         collect(tmp_path)
     out = rescore_batch(tmp_path, TASKS)
     assert out["skipped"] == {} and len(out["rows"]) == 1 and "error" in out["rows"][0]
+
+
+@pytest.mark.parametrize("events", [
+    [{"type": "start", "task_id": "t1"}],
+    [{"type": "start", "task_id": "t0"}, {"type": "made_up"}],
+    [{"type": "start", "task_id": "t0"}, {"type": "model"}, {"type": "start", "task_id": "t0"}],
+    [{"type": "tool"}, {"type": "start", "task_id": "t0"}],
+    [{"type": "start", "task_id": "t0"}, {"type": "transcript"}, {"type": "model"}],
+])
+def test_a_foreign_or_impossible_prefix_cannot_trigger_a_retry(tmp_path, events):
+    from rlab.regrade import rescore_batch
+    d = tmp_path / "t0__s0" / "attempt-1"
+    d.mkdir(parents=True)
+    (d / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = []
+    outcome, = batch(tmp_path, lambda: calls.append(1) or solver(), [("t0", 0)])
+    assert not calls and outcome["status"] == "record_error"
+    assert "error" in rescore_batch(tmp_path, TASKS)["rows"][0]
+
+
+def test_new_records_bind_sample_and_superseded_damage_is_reported(tmp_path):
+    from rlab.regrade import rescore_batch
+    import shutil
+    batch(tmp_path, solver, [("t0", 0)])
+    job = tmp_path / "t0__s0"
+    d = job / "attempt-1"
+    assert json.loads((d / "result.json").read_text())["sample"] == 0
+    other = tmp_path / "t0__s1" / "attempt-1"
+    shutil.copytree(d, other)
+    (other / "result.json").unlink()
+    assert "error" in rescore_batch(tmp_path, TASKS)["rows"][1]
+    other.parent.rename(tmp_path / "quarantined")
+    d.rename(job / "attempt-2")
+    d.mkdir()
+    (d / "trace.jsonl").write_text('{"type":"st')
+    row, = collect(tmp_path)
+    assert row["solved"] and row["unreadable_prior_attempts"] == [1]

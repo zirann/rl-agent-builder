@@ -53,9 +53,16 @@ def experiment_verdict(messages, i):
     m = messages[i]
     if m["role"] != "tool":
         return None
-    call = next((c for a in reversed(messages[:i]) if a["role"] == "assistant" for c in (a.get("tool_calls") or [])
-                 if c.get("id") == m.get("tool_call_id")), None)  # the nearest earlier call: ids can repeat (Codex)
-    if call is None or call["function"]["name"] != "run_experiment":
+    # Results follow the calls in order. IDs may repeat across or even within turns.
+    j = i - 1
+    while j >= 0 and messages[j]["role"] == "tool":
+        j -= 1
+    if j < 0 or messages[j]["role"] != "assistant":
+        return None
+    calls = messages[j].get("tool_calls") or []
+    k = i - j - 1
+    if (k >= len(calls) or calls[k].get("id") != m.get("tool_call_id")
+            or calls[k]["function"]["name"] != "run_experiment"):
         return None
     found = VERDICT.findall(str(m.get("content", "")).split("\nOutput of the standard run", 1)[0])
     return found[-1] if found else None
@@ -75,9 +82,20 @@ def first_solve(messages):
     return messages
 
 
+def previous_experiment(messages, t):
+    """Use the last experiment verdict in the previous turn, even if a read followed it."""
+    for i in range(t - 1, -1, -1):
+        if messages[i]["role"] != "tool":
+            break
+        verdict = experiment_verdict(messages, i)
+        if verdict is not None:
+            return verdict
+    return None
+
+
 def recovering(messages, t) -> bool:
     """The turn answers an experiment that crashed or stayed below the threshold."""
-    return t > 0 and experiment_verdict(messages, t - 1) == "no"
+    return previous_experiment(messages, t) == "no"
 
 
 def turn_examples(tok, row, max_len, stats, targets="all", recovery_weight=1.0):
@@ -95,7 +113,7 @@ def turn_examples(tok, row, max_len, stats, targets="all", recovery_weight=1.0):
     for t, m in enumerate(messages):
         if m["role"] != "assistant" or (chosen is not None and t not in chosen):
             continue
-        if (targets == "skip-after-solved" and t > 0 and experiment_verdict(messages, t - 1) == "yes"
+        if (targets == "skip-after-solved" and previous_experiment(messages, t) == "yes"
                 and not any(c["function"]["name"] == "submit" for c in m.get("tool_calls", []))):
             stats["skipped_after_solved"] = stats.get("skipped_after_solved", 0) + 1
             continue
