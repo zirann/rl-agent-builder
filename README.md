@@ -4,7 +4,7 @@ Can a language model write code that trains a controller, notice when training g
 
 RL Agent Builder gives a coding agent an editable Python file and a Gymnasium task. The agent can train, read the results, change the code and try again. At submission the environment retrains the program and scores it on held-out episodes. You get the submitted program, a trajectory and an experiment report.
 
-[Run the demo](#run-the-demo) · [Evaluation design](EVALUATION.md) · [What changed after testing](EVALUATION.md#what-changed-after-testing) · [Episode data](benchmarks/episodes.csv) · [Training code](cloud/train_lora.py)
+[Run the demo](#run-the-demo) · [Evaluation design](EVALUATION.md) · [What changed after testing](EVALUATION.md#what-changed-after-testing) · [Episode data](benchmarks/episodes.csv) · [Fine-tuning study](experiments/fine-tuning/) · [Training code](cloud/train_lora.py)
 
 ## Run the demo
 
@@ -72,6 +72,14 @@ Recompute the table and the paired interval directly from the [per-episode outco
 ```
 
 These are historical measurements. Earlier releases trained the two controllers with different seeds. The current code pairs their seeds and uses a revised development suite. The CSV supports recomputing the aggregate statistics. It cannot replay the original model conversations or prove that a fresh run will produce the same results.
+
+### Can the student learn to fix failed experiments?
+
+I tested a second round of fine-tuning on fresh repair tasks and kept the base model. The selected adapter repeated writes more often and recovered from a smaller share of failed experiments. The reward comparison was inconclusive. The [follow-up study](experiments/fine-tuning/) includes the development decision, two training seeds, failure counts and paired results.
+
+```sh
+python3 experiments/fine-tuning/reproduce.py --check
+```
 
 ## Test and extend
 

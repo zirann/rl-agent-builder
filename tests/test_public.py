@@ -54,3 +54,38 @@ def test_training_source_is_local_before_loading_and_saving(tmp_path, monkeypatc
     for name in (str(snapshot), "Qwen/Qwen3.5-4B"):
         assert processor in list(Path(resolve_model(name)).iterdir())
     assert calls == ["Qwen/Qwen3.5-4B"]
+
+
+def test_fine_tuning_snapshot_and_tables(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    source = DATA.parent / "experiments" / "fine-tuning"
+    work = shutil.copytree(source, tmp_path / "f1")
+    command = [sys.executable, str(work / "reproduce.py"), "--check"]
+    subprocess.run(command, cwd=tmp_path, check=True)
+
+    report = work / "README.md"
+    report.write_text(report.read_text().replace("B0 vs Base", "Base vs B0"))
+    error = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert error.returncode and "README differs from F1 data: subsets" in error.stderr
+    shutil.copyfile(source / report.name, report)
+
+    for path in work.glob("*.csv"):
+        path.write_text("\n".join(path.read_text().splitlines()[:-1]) + "\n")
+        error = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+        assert error.returncode and f"Changed F1 snapshot: {path.name}" in error.stderr
+        shutil.copyfile(source / path.name, path)
+
+
+def test_f1_historical_primary_interval_before_rounding():
+    import runpy
+
+    # The 50th and 51st ordered draws round to the same displayed lower bound.
+    f1 = runpy.run_path(str(DATA.parent / "experiments" / "fine-tuning" / "reproduce.py"))
+    groups = f1["read"]("confirmatory-results.csv", f1["CONFIRM"], 16, 2)
+    delta = {k: float(row["reward"]) - float(groups["Base"][k]["reward"])
+             for k, row in groups["B0"].items()}
+    expected = (-0.09813842900753007, -0.3437421357928379, 0.14746527777777776)
+    assert f1["paired_interval"](delta) == pytest.approx(expected, abs=1e-14)

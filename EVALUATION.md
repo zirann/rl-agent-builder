@@ -27,7 +27,7 @@ A program implements `train(env, budget, seed)` and returns a controller with `a
 
 **What happens when the runner fails?** Retrying a completed job after a read error gives the model an extra chance. The [batch tests](tests/test_batch.py) distinguish an interrupted attempt from a record that cannot be read. A damaged record calls for inspection. A valid end event can restore a missing result. [Regrading](rlab/regrade.py) can then test another threshold on saved returns without paying for another model run. It cannot test how the model would respond to different feedback.
 
-**Would I switch to the tuned model?** I kept the base model. The [historical comparison](README.md#recorded-results) shows why. Across the same 42 task and sample pairs, the tuned model solved four cases that the base model missed and lost three that the base solved. Both submitted 13 times. The change in mean reward was too uncertain to justify switching. I would next compare training on complete solutions with training on small corrections to the same failures, and hold out entire families of fixes.
+**Would I switch to the tuned model?** I kept the base model. The [historical comparison](README.md#recorded-results) shows why. Across the same 42 task and sample pairs, the tuned model solved four cases that the base model missed and lost three that the base solved. Both submitted 13 times. The change in mean reward was too uncertain to justify switching. In a [second study](experiments/fine-tuning/), I added examples of edits after failed experiments and tested a different loss. I picked one recipe on development tasks, then checked it against Base on separate repairs. I saw no reliable gain that justified switching.
 
 You can check the paired outcomes from the repository root with Python alone. The two digits give the base and tuned solve flags in that order.
 
@@ -112,3 +112,9 @@ The [CSV](benchmarks/episodes.csv) has one row per planned sample in four comple
 The teacher solved 45 training episodes. The student solved one more test episode after training, while its mean reward declined slightly. The interval includes both improvement and deterioration. These data cannot establish an improvement or equivalence. The CSV can reproduce the published arithmetic. References in source comments to historical reports and validation artifacts describe development runs. These archives are excluded from this release. Assessing a particular model decision or verifying the original simulator return would require the private traces and programs.
 
 Two later checks used those private traces and programs. Rescoring the stored results with the current scoring code (`rlab regrade`) reproduced all 105 recorded verdicts of submitted episodes. The learning check retrained the 94 solved programs with 1% of the budget: 93 ran cleanly without solving and 1 was inconclusive. Neither check can be repeated from the CSV.
+
+## How to read the follow-up
+
+The [fine-tuning study](experiments/fine-tuning/) asks whether extra repair examples helped Qwen3.5-4B recover. The earlier test set supplied the development tasks. Only the new repair set was reserved for confirmation. The [protocol](experiments/fine-tuning/protocol.md) explains how the examples overlap, which comparisons were secondary, and when partial results were visible.
+
+Compare model variants within each study. The original and follow-up scores come from different task mixes and evaluation versions. The new [episode outcomes](experiments/fine-tuning/confirmatory-results.csv) and [behavior counts](experiments/fine-tuning/behavior-analysis.csv) share a key of model, task and sample. This lets you check, for example, whether repeated writes came from a few difficult tasks.
